@@ -1,0 +1,12 @@
+/backup/
+/build/
+/build-*/
+/managed_components/
+/.venv/
+/sdkconfig
+/sdkconfig.*
+!/sdkconfig.defaults
+/preview.html
+/main/calendar_assets.bin
+/main/calendar_assets.h
+__pycache__/

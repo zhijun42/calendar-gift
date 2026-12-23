@@ -1,0 +1,551 @@
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <time.h>
+
+#include "calendar_assets.h"
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#include "esp_heap_caps.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_rgb.h"
+#include "esp_lcd_touch_gt911.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "jpeg_decoder.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+enum {
+    screen_width = 800,
+    screen_height = 480,
+    frame_bytes = screen_width * screen_height * sizeof(uint16_t),
+    tracks_capacity_bytes = 392 * 640 * sizeof(uint16_t),
+    expander_sd_idle = 1 << 4,
+    expander_lcd_reset = 1 << 3,
+    expander_lcd_backlight = 1 << 2,
+    expander_touch_reset = 1 << 1,
+    expander_lcd_power = 1 << 6,
+    touch_irq_pin = GPIO_NUM_4,
+    seconds_per_day = 86400,
+};
+
+typedef struct {
+    int start_x;
+    int start_y;
+    int scroll_start_y;
+    bool down;
+    bool along_tracks;
+    bool scrolling;
+} touch_gesture_t;
+
+typedef struct {
+    char command[32];
+    size_t length;
+    bool overflow;
+} serial_input_t;
+
+static const char *tag = "desk_calendar";
+extern const uint8_t artwork[] asm("_binary_calendar_assets_bin_start");
+extern const uint8_t artwork_end[] asm("_binary_calendar_assets_bin_end");
+
+static esp_lcd_panel_handle_t panel;
+static esp_lcd_touch_handle_t touch;
+static i2c_master_dev_handle_t expander_output;
+static SemaphoreHandle_t vertical_sync;
+static uint16_t *frame_buffers[2];
+static uint16_t *plate_pixels;
+static uint16_t *track_pixels;
+static unsigned next_frame = 1;
+static const album_asset_t *album_layout;
+static nvs_handle_t settings;
+static bool have_settings;
+
+static bool show_album = true;
+static unsigned palette;
+static int browse_days;
+static int scroll_y;
+static int64_t observed_day;
+static unsigned active_sample;
+static unsigned displayed_frames;
+
+static bool on_vertical_sync(esp_lcd_panel_handle_t handle, const esp_lcd_rgb_panel_event_data_t *event, void *context)
+{
+    BaseType_t wake = pdFALSE;
+    xSemaphoreGiveFromISR(context, &wake);
+    return wake == pdTRUE;
+}
+
+static i2c_master_dev_handle_t attach_i2c_device(i2c_master_bus_handle_t bus, uint8_t address)
+{
+    const i2c_device_config_t config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = address,
+        .scl_speed_hz = 400000,
+    };
+    i2c_master_dev_handle_t device;
+    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &config, &device));
+    return device;
+}
+
+static esp_err_t prepare_board(void)
+{
+    const i2c_master_bus_config_t config = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = GPIO_NUM_8,
+        .scl_io_num = GPIO_NUM_9,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t bus;
+    ESP_ERROR_CHECK(i2c_new_master_bus(&config, &bus));
+    i2c_master_dev_handle_t expander_mode = attach_i2c_device(bus, 0x24);
+    expander_output = attach_i2c_device(bus, 0x38);
+    const uint8_t output_mode = 1;
+    const esp_err_t model_probe = i2c_master_transmit(expander_mode, &output_mode, 1, 50);
+    if (model_probe != ESP_OK) {
+        ESP_LOGE(tag, "LCD7 expander did not respond on GPIO8/9: %s", esp_err_to_name(model_probe));
+        return model_probe;
+    }
+    ESP_ERROR_CHECK(gpio_set_direction(touch_irq_pin, GPIO_MODE_OUTPUT));
+    ESP_ERROR_CHECK(gpio_set_level(touch_irq_pin, 0));
+    uint8_t lines = expander_sd_idle | expander_lcd_power;
+    ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &lines, 1, 50));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    // USB and CAN share the S3 data pins. Keep the expander's USB_SEL output low.
+    lines |= expander_lcd_reset | expander_touch_reset;
+    ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &lines, 1, 50));
+    vTaskDelay(pdMS_TO_TICKS(200));
+    ESP_ERROR_CHECK(gpio_reset_pin(touch_irq_pin));
+
+    esp_lcd_panel_io_i2c_config_t touch_io_config = ESP_LCD_TOUCH_IO_I2C_GT911_CONFIG();
+    touch_io_config.scl_speed_hz = 400000;
+    touch_io_config.dev_addr = 0x5D;
+    if (i2c_master_probe(bus, touch_io_config.dev_addr, 50) != ESP_OK) {
+        touch_io_config.dev_addr = 0x14;
+    }
+    esp_err_t found = i2c_master_probe(bus, touch_io_config.dev_addr, 50);
+    if (found != ESP_OK) {
+        ESP_LOGE(tag, "GT911 probe failed: %s", esp_err_to_name(found));
+        return ESP_OK;
+    }
+    esp_lcd_panel_io_handle_t touch_io;
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(bus, &touch_io_config, &touch_io));
+    const esp_lcd_touch_config_t touch_config = {
+        .x_max = screen_width,
+        .y_max = screen_height,
+        .rst_gpio_num = -1,
+        .int_gpio_num = -1,
+    };
+    ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_gt911(touch_io, &touch_config, &touch));
+    ESP_LOGI(tag, "GT911 ready at 0x%02x", touch_io_config.dev_addr);
+    return ESP_OK;
+}
+
+static void initialize_display(void)
+{
+    const esp_lcd_rgb_panel_config_t config = {
+        .clk_src = LCD_CLK_SRC_DEFAULT,
+        .timings = {
+            .pclk_hz = 16000000,
+            .h_res = screen_width,
+            .v_res = screen_height,
+            .hsync_pulse_width = 4,
+            .hsync_back_porch = 8,
+            .hsync_front_porch = 8,
+            .vsync_pulse_width = 4,
+            .vsync_back_porch = 8,
+            .vsync_front_porch = 8,
+            .flags.pclk_active_neg = true,
+        },
+        .data_width = 16,
+        .bits_per_pixel = 16,
+        .num_fbs = 2,
+        .bounce_buffer_size_px = screen_width * 10,
+        .hsync_gpio_num = GPIO_NUM_46,
+        .vsync_gpio_num = GPIO_NUM_3,
+        .de_gpio_num = GPIO_NUM_5,
+        .pclk_gpio_num = GPIO_NUM_7,
+        .disp_gpio_num = -1,
+        .data_gpio_nums = {14, 38, 18, 17, 10, 39, 0, 45, 48, 47, 21, 1, 2, 42, 41, 40},
+        .flags.fb_in_psram = true,
+    };
+    vertical_sync = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(vertical_sync ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&config, &panel));
+    const esp_lcd_rgb_panel_event_callbacks_t callbacks = {.on_vsync = on_vertical_sync};
+    ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel, &callbacks, vertical_sync));
+    ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(panel, 2, (void **)&frame_buffers[0], (void **)&frame_buffers[1]));
+    ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+    plate_pixels = heap_caps_malloc(frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    track_pixels = heap_caps_malloc(tracks_capacity_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(plate_pixels && track_pixels ? ESP_OK : ESP_ERR_NO_MEM);
+}
+
+static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
+{
+    ESP_ERROR_CHECK(image.offset + image.bytes <= (size_t)(artwork_end - artwork) ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    esp_jpeg_image_cfg_t config = {
+        .indata = (uint8_t *)(artwork + image.offset),
+        .indata_size = image.bytes,
+        .outbuf = (uint8_t *)pixels,
+        .outbuf_size = capacity,
+        .out_format = JPEG_IMAGE_FORMAT_RGB565,
+        .out_scale = JPEG_IMAGE_SCALE_0,
+    };
+    esp_jpeg_image_output_t output;
+    ESP_ERROR_CHECK(esp_jpeg_decode(&config, &output));
+    ESP_ERROR_CHECK(output.width == image.width && output.height == image.height ? ESP_OK : ESP_ERR_INVALID_SIZE);
+}
+
+static int64_t current_calendar_day(void)
+{
+    return ((int64_t)time(NULL) + CALENDAR_UTC_OFFSET_SECONDS) / seconds_per_day;
+}
+
+static void save_setting(const char *key, int64_t value)
+{
+    if (!have_settings) {
+        return;
+    }
+    esp_err_t result = nvs_set_i64(settings, key, value);
+    if (result == ESP_OK) {
+        result = nvs_commit(settings);
+    }
+    if (result != ESP_OK) {
+        ESP_LOGW(tag, "Could not save %s: %s", key, esp_err_to_name(result));
+    }
+}
+
+static void set_calendar_time(int64_t epoch)
+{
+    struct timeval next_time = {.tv_sec = (time_t)epoch};
+    if (settimeofday(&next_time, NULL) != 0) {
+        ESP_LOGE(tag, "Could not set calendar time");
+    }
+}
+
+static void initialize_calendar(void)
+{
+    int64_t epoch = CALENDAR_BUILD_EPOCH;
+    esp_err_t storage = nvs_flash_init();
+    if (storage == ESP_OK) {
+        storage = nvs_open("lcd7calendar", NVS_READWRITE, &settings);
+    }
+    have_settings = storage == ESP_OK;
+    if (have_settings) {
+        int64_t stored_value;
+        if (nvs_get_i64(settings, "epoch", &stored_value) == ESP_OK && stored_value > epoch) {
+            epoch = stored_value;
+        }
+        if (nvs_get_i64(settings, "palette", &stored_value) == ESP_OK &&
+            stored_value >= 0 && stored_value < calendar_palette_count) {
+            palette = (unsigned)stored_value;
+        }
+    } else {
+        ESP_LOGW(tag, "Offline settings unavailable: %s", esp_err_to_name(storage));
+    }
+    if (time(NULL) < epoch) {
+        set_calendar_time(epoch);
+    }
+    observed_day = current_calendar_day();
+}
+
+static unsigned select_sample(void)
+{
+    static const uint8_t order[calendar_sample_count] = {0, 3, 1, 4, 2};
+    const int64_t start_day = (CALENDAR_BUILD_EPOCH + CALENDAR_UTC_OFFSET_SECONDS) / seconds_per_day;
+    const int position = (observed_day + browse_days - start_day) % calendar_sample_count;
+    return order[(position + calendar_sample_count) % calendar_sample_count];
+}
+
+static uint16_t blend_calendar_ink(uint16_t pixel, unsigned opacity)
+{
+    const unsigned inverse = 255 - opacity;
+    const unsigned red = (((pixel >> 11) & 31) * inverse + 6 * opacity + 127) / 255;
+    const unsigned green = (((pixel >> 5) & 63) * inverse + 10 * opacity + 127) / 255;
+    const unsigned blue = ((pixel & 31) * inverse + 4 * opacity + 127) / 255;
+    return (red << 11) | (green << 5) | blue;
+}
+
+static void draw_date_mask(image_asset_t glyph, unsigned x, unsigned y)
+{
+    const uint8_t *mask = artwork + glyph.offset;
+    ESP_ERROR_CHECK(x + glyph.width <= screen_width && y + glyph.height <= screen_height ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    for (unsigned row = 0; row < glyph.height; ++row) {
+        uint16_t *line = plate_pixels + (y + row) * screen_width + x;
+        for (unsigned column = 0; column < glyph.width; ++column) {
+            const uint8_t opacity = *mask++;
+            if (opacity) {
+                line[column] = blend_calendar_ink(line[column], opacity);
+            }
+        }
+    }
+}
+
+static void draw_film_date(const film_asset_t *film)
+{
+    const time_t date_in_timezone = (observed_day + browse_days) * seconds_per_day;
+    struct tm date;
+    gmtime_r(&date_in_timezone, &date);
+    draw_date_mask(calendar_date_digits[date.tm_mday - 1], film->date_x, film->date_y + 1);
+    draw_date_mask(calendar_date_months[date.tm_mon], film->date_x + 116, film->date_y + 25);
+    draw_date_mask(calendar_date_weekdays[date.tm_wday], film->date_x + 116, film->date_y + 48);
+}
+
+static void present_frame(void)
+{
+    uint16_t *frame = frame_buffers[next_frame];
+    memcpy(frame, plate_pixels, frame_bytes);
+    if (album_layout) {
+        const unsigned width = album_layout->tracks.width;
+        for (unsigned y = 0; y < album_layout->view_height; ++y) {
+            uint16_t *target = frame + (album_layout->y + y) * screen_width + album_layout->x;
+            memcpy(target, track_pixels + (scroll_y + y) * width, width * sizeof(uint16_t));
+        }
+    }
+    xSemaphoreTake(vertical_sync, 0);
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, 0, screen_width, screen_height, frame));
+    if (xSemaphoreTake(vertical_sync, pdMS_TO_TICKS(80)) != pdTRUE) {
+        ESP_LOGW(tag, "Screen refresh timed out");
+    }
+    next_frame ^= 1;
+    ++displayed_frames;
+}
+
+static void log_screen(void)
+{
+    ESP_LOGI(tag, "screen=%s card=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s",
+             show_album ? "album" : "film", active_sample, palette, observed_day + browse_days,
+             scroll_y, displayed_frames, touch ? "ready" : "absent");
+}
+
+static void open_calendar_card(void)
+{
+    active_sample = select_sample();
+    scroll_y = 0;
+    album_layout = NULL;
+    if (show_album) {
+        album_layout = &calendar_albums[active_sample * calendar_palette_count + palette];
+        decode_image(album_layout->plate, plate_pixels, frame_bytes);
+        decode_image(album_layout->tracks, track_pixels, tracks_capacity_bytes);
+    } else {
+        const film_asset_t *film = &calendar_films[active_sample];
+        decode_image(film->plate, plate_pixels, frame_bytes);
+        draw_film_date(film);
+    }
+    present_frame();
+    log_screen();
+}
+
+static void change_day(int difference)
+{
+    if (browse_days + difference >= -3650 && browse_days + difference <= 3650) {
+        browse_days += difference;
+        open_calendar_card();
+    }
+}
+
+static void change_page(bool album)
+{
+    if (show_album != album) {
+        show_album = album;
+        open_calendar_card();
+    }
+}
+
+static void cycle_palette(void)
+{
+    if (show_album) {
+        palette = (palette + 1) % calendar_palette_count;
+        save_setting("palette", palette);
+        open_calendar_card();
+    }
+}
+
+static void scroll_tracks(int target)
+{
+    if (!album_layout) {
+        return;
+    }
+    const int max_scroll = album_layout->tracks.height - album_layout->view_height;
+    const int clamped = target < 0 ? 0 : target > max_scroll ? max_scroll : target;
+    if (clamped != scroll_y) {
+        scroll_y = clamped;
+        present_frame();
+    }
+}
+
+static void tap_controls(int x, int y)
+{
+    if (y < 425) {
+        return;
+    }
+    if (x >= 20 && x < 116) {
+        change_page(false);
+    } else if (x >= 116 && x < 216) {
+        change_page(true);
+    } else if (x >= 482 && x < 577) {
+        cycle_palette();
+    } else if (x >= 577 && x < 674) {
+        change_day(-1);
+    } else if (x >= 674 && x <= 775) {
+        change_day(1);
+    }
+}
+
+static void poll_touch(void)
+{
+    static touch_gesture_t gesture;
+    static int last_x;
+    static int last_y;
+    static int64_t touch_error_at_ms;
+    if (!touch) {
+        return;
+    }
+    esp_err_t result = esp_lcd_touch_read_data(touch);
+    if (result != ESP_OK) {
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (now_ms - touch_error_at_ms >= 5000) {
+            ESP_LOGW(tag, "Touch read failed: %s", esp_err_to_name(result));
+            touch_error_at_ms = now_ms;
+        }
+        return;
+    }
+    esp_lcd_touch_point_data_t point;
+    uint8_t count = 0;
+    result = esp_lcd_touch_get_data(touch, &point, &count, 1);
+    if (result != ESP_OK) {
+        return;
+    }
+    if (count) {
+        last_x = point.x;
+        last_y = point.y;
+        if (!gesture.down) {
+            gesture = (touch_gesture_t){
+                .start_x = last_x,
+                .start_y = last_y,
+                .scroll_start_y = scroll_y,
+                .down = true,
+                .along_tracks = album_layout && last_x >= album_layout->x - 10 &&
+                               last_y >= album_layout->y && last_y < album_layout->y + album_layout->view_height,
+            };
+        }
+        const int dy = last_y - gesture.start_y;
+        const int dx = last_x - gesture.start_x;
+        if (gesture.along_tracks && (gesture.scrolling || (abs(dy) >= 5 && abs(dy) > abs(dx)))) {
+            gesture.scrolling = true;
+            scroll_tracks(gesture.scroll_start_y - dy);
+        }
+        return;
+    }
+    if (gesture.down) {
+        gesture.down = false;
+        const int dx = last_x - gesture.start_x;
+        const int dy = last_y - gesture.start_y;
+        if (!gesture.scrolling && gesture.start_y < 425 && abs(dx) > 85 && abs(dx) > abs(dy)) {
+            change_day(dx < 0 ? 1 : -1);
+        } else if (abs(dx) < 15 && abs(dy) < 15) {
+            tap_controls(gesture.start_x, gesture.start_y);
+        }
+    }
+}
+
+static void handle_serial_command(const char *command)
+{
+    if (strcmp(command, "status") == 0) {
+        log_screen();
+    } else if (strcmp(command, "film") == 0) {
+        change_page(false);
+    } else if (strcmp(command, "album") == 0) {
+        change_page(true);
+    } else if (strcmp(command, "next") == 0) {
+        change_day(1);
+    } else if (strcmp(command, "previous") == 0) {
+        change_day(-1);
+    } else if (strcmp(command, "palette") == 0) {
+        cycle_palette();
+    } else if (strncmp(command, "time ", 5) == 0) {
+        char *end;
+        const int64_t epoch = strtoll(command + 5, &end, 10);
+        if (*end == '\0' && epoch >= INT64_C(1577836800) && epoch < INT64_C(4102444800)) {
+            set_calendar_time(epoch);
+            save_setting("epoch", epoch);
+            observed_day = current_calendar_day();
+            browse_days = 0;
+            open_calendar_card();
+        }
+    }
+}
+
+static void dispatch_serial_bytes(serial_input_t *input, const uint8_t *data, int bytes)
+{
+    for (int index = 0; index < bytes; ++index) {
+        if (data[index] == '\r' || data[index] == '\n') {
+            if (input->length && !input->overflow) {
+                input->command[input->length] = '\0';
+                handle_serial_command(input->command);
+            }
+            input->length = 0;
+            input->overflow = false;
+        } else if (input->length < sizeof(input->command) - 1) {
+            input->command[input->length++] = data[index];
+        } else {
+            input->overflow = true;
+        }
+    }
+}
+
+static void poll_serial(void)
+{
+    static serial_input_t usb_input;
+    static serial_input_t uart_input;
+    uint8_t data[32];
+    int bytes = usb_serial_jtag_read_bytes(data, sizeof(data), 0);
+    dispatch_serial_bytes(&usb_input, data, bytes);
+    bytes = uart_read_bytes(UART_NUM_0, data, sizeof(data), 0);
+    dispatch_serial_bytes(&uart_input, data, bytes);
+}
+
+void app_main(void)
+{
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0));
+    uart_vfs_dev_use_driver(UART_NUM_0);
+    usb_serial_jtag_driver_config_t console = {.tx_buffer_size = 512, .rx_buffer_size = 128};
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&console));
+    usb_serial_jtag_vfs_use_driver();
+    if (prepare_board() != ESP_OK) {
+        return;
+    }
+    initialize_calendar();
+    initialize_display();
+    open_calendar_card();
+    const uint8_t lines = expander_sd_idle | expander_lcd_power | expander_lcd_reset |
+                          expander_touch_reset | expander_lcd_backlight;
+    ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &lines, 1, 50));
+    ESP_LOGI(tag, "LCD7 calendar ready, %ux%u", screen_width, screen_height);
+
+    for (;;) {
+        poll_serial();
+        poll_touch();
+        const int64_t latest_day = current_calendar_day();
+        if (latest_day != observed_day) {
+            observed_day = latest_day;
+            browse_days = 0;
+            save_setting("epoch", time(NULL));
+            open_calendar_card();
+        }
+        vTaskDelay(pdMS_TO_TICKS(14));
+    }
+}
