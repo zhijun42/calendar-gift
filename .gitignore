@@ -8,6 +8,7 @@
 !/sdkconfig.defaults
 /preview.html
 /layouts.local.json
+/frame-key.local.txt
 /main/calendar_assets.bin
 /main/calendar_assets.h
 __pycache__/

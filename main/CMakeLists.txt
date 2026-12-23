@@ -1,6 +1,6 @@
-idf_component_register(SRCS "calendar.c" "somewhere_map.c" "wifi_station.c" INCLUDE_DIRS "."
+idf_component_register(SRCS "calendar.c" "somewhere_map.c" "photo_store.c" "photo_server.c" "wifi_station.c" INCLUDE_DIRS "."
     REQUIRES esp_driver_gpio esp_driver_i2c esp_driver_uart esp_driver_usb_serial_jtag esp_lcd esp_timer nvs_flash
-             esp_wifi esp_event esp_netif esp_partition)
+             esp_wifi esp_event esp_netif esp_http_server esp_partition)
 
 # The encoder's info log would expose the entire map URL and its coordinates on UART.
 idf_component_get_property(qr_lib espressif__qrcode COMPONENT_LIB)

@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "calendar_assets.h"
+#include "photo_server.h"
 #include "wifi_station.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -29,8 +30,6 @@
 #include "nvs_flash.h"
 
 enum {
-    screen_width = 800,
-    screen_height = 480,
     frame_bytes = screen_width * screen_height * sizeof(uint16_t),
     tracks_capacity_bytes = 392 * 640 * sizeof(uint16_t),
     expander_sd_idle = 1 << 4,
@@ -64,6 +63,7 @@ typedef struct {
 
 static const char *tag = "desk_calendar";
 static const uint8_t *artwork;
+static bool photo_pinned;
 
 static esp_lcd_panel_handle_t panel;
 static esp_lcd_touch_handle_t touch;
@@ -353,6 +353,10 @@ static void present_frame(void)
 
 static void log_screen(void)
 {
+    if (photo_pinned) {
+        ESP_LOGI(tag, "screen=photo frames=%u", displayed_frames);
+        return;
+    }
     const int64_t slot = observed_slot + browse_slots;
     ESP_LOGI(tag, "screen=%s card=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s film=%u album=%u",
              show_album ? "album" : "film", show_album ? active_pair.album : active_pair.film,
@@ -360,8 +364,23 @@ static void log_screen(void)
              slot % 2 ? "evening" : "morning", active_pair.film, active_pair.album);
 }
 
+static esp_err_t pin_photo(uint8_t *jpeg, size_t size)
+{
+    esp_err_t result = photo_replace(settings, jpeg, size, plate_pixels);
+    if (result == ESP_OK) {
+        photo_pinned = true;
+        album_layout = NULL;
+        present_frame();
+        log_screen();
+    }
+    return result;
+}
+
 static void open_calendar_card(void)
 {
+    if (photo_pinned) {
+        return;
+    }
     const int64_t slot = observed_slot + browse_slots;
     active_pair = select_pair(slot);
     scroll_y = 0;
@@ -376,6 +395,30 @@ static void open_calendar_card(void)
     }
     present_frame();
     log_screen();
+}
+
+static void switch_display(bool photo)
+{
+    if (!have_settings || photo == photo_pinned) {
+        present_frame();
+        return;
+    }
+    if (photo) {
+        photo_pinned = photo_restore(settings, plate_pixels);
+        if (!photo_pinned) {
+            open_calendar_card();
+            return;
+        }
+        album_layout = NULL;
+        present_frame();
+        log_screen();
+    } else if (photo_unpin(settings) == ESP_OK) {
+        photo_pinned = false;
+        browse_slots = 0;
+        open_calendar_card();
+    } else {
+        present_frame();
+    }
 }
 
 static void browse_slot(int difference)
@@ -438,6 +481,10 @@ static void poll_touch(void)
     static int last_x;
     static int last_y;
     static int64_t touch_error_at_ms;
+    if (photo_pinned) {
+        gesture.down = false;
+        return;
+    }
     if (!touch) {
         return;
     }
@@ -498,6 +545,10 @@ static void handle_serial_command(char *command)
         if (result != ESP_OK) {
             ESP_LOGE(tag, "Wi-Fi setup failed: %s", esp_err_to_name(result));
         }
+    } else if (strcmp(command, "calendar") == 0 || strcmp(command, "photo") == 0) {
+        switch_display(strcmp(command, "photo") == 0);
+    } else if (photo_pinned && strncmp(command, "time ", 5) != 0) {
+        log_screen();
     } else if (strcmp(command, "film") == 0) {
         change_page(false);
     } else if (strcmp(command, "album") == 0) {
@@ -564,16 +615,28 @@ void app_main(void)
     initialize_calendar();
     map_artwork();
     initialize_display();
-    open_calendar_card();
+    photo_pinned = have_settings && photo_is_pinned(settings) && photo_restore(settings, plate_pixels);
+    if (photo_pinned) {
+        present_frame();
+        log_screen();
+    } else {
+        open_calendar_card();
+    }
     const uint8_t lines = expander_sd_idle | expander_lcd_power | expander_lcd_reset |
                           expander_touch_reset | expander_lcd_backlight;
     ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &lines, 1, 50));
     ESP_LOGI(tag, "LCD7 calendar ready, %ux%u", screen_width, screen_height);
     if (have_settings) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(station_start(settings));
+        esp_err_t err = station_start(settings);
+        if (err == ESP_OK) {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(photo_server_start());
+        } else {
+            ESP_LOGE(tag, "Wi-Fi unavailable: %s", esp_err_to_name(err));
+        }
     }
 
     for (;;) {
+        photo_server_poll(pin_photo);
         poll_serial();
         poll_touch();
         station_poll();
