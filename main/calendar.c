@@ -45,6 +45,9 @@ enum {
     date_right = 764,
     date_baseline = 94,
     date_spacing = 8,
+    menu_area_height = screen_height / 5,
+    tap_max_duration_us = 500000,
+    tap_slop = 15,
 };
 
 typedef struct {
@@ -54,8 +57,8 @@ typedef struct {
     bool down;
     bool along_tracks;
     bool scrolling;
-    bool held;
-    int64_t started;
+    bool moved;
+    int64_t started_us;
 } touch_gesture_t;
 
 typedef struct {
@@ -510,8 +513,10 @@ static void tap_calendar(int x, int y)
         } else {
             present_frame();
         }
-    } else if (photo_pinned) {
+    } else if (y < menu_area_height) {
         show_menu();
+    } else if (photo_pinned) {
+        return;
     } else if (!show_album) {
         change_page(true);
     } else if (contains_point(album_cover, x, y) || contains_point(film_button, x, y)) {
@@ -559,23 +564,17 @@ static void poll_touch(void)
                 .start_y = last_y,
                 .scroll_start_y = scroll_y,
                 .down = true,
-                .started = esp_timer_get_time(),
+                .started_us = esp_timer_get_time(),
                 .along_tracks = !menu_deadline && album_layout && last_x >= album_layout->x - 10 &&
                                last_y >= album_layout->y && last_y < album_layout->y + album_layout->view_height,
             };
         }
         const int dy = last_y - gesture.start_y;
         const int dx = last_x - gesture.start_x;
-        if (gesture.held || menu_deadline) {
-            return;
+        if (abs(dx) >= tap_slop || abs(dy) >= tap_slop) {
+            gesture.moved = true;
         }
-        if (abs(dx) >= 15 || abs(dy) >= 15) {
-            gesture.started = esp_timer_get_time();
-        }
-        if (!gesture.scrolling && abs(dx) < 15 && abs(dy) < 15 && esp_timer_get_time() - gesture.started >= 800000) {
-            gesture.held = true;
-            show_menu();
-        } else if (gesture.along_tracks && (gesture.scrolling || (abs(dy) >= 5 && abs(dy) > abs(dx)))) {
+        if (gesture.along_tracks && (gesture.scrolling || (abs(dy) >= 5 && abs(dy) > abs(dx)))) {
             gesture.scrolling = true;
             scroll_tracks(gesture.scroll_start_y - dy);
         }
@@ -583,15 +582,14 @@ static void poll_touch(void)
     }
     if (gesture.down) {
         gesture.down = false;
-        if (gesture.held) {
+        if (gesture.scrolling) {
             return;
         }
         const int dx = last_x - gesture.start_x;
         const int dy = last_y - gesture.start_y;
-        if (!photo_pinned && !menu_deadline &&
-            !gesture.scrolling && abs(dx) > 85 && abs(dx) > abs(dy)) {
+        if (!photo_pinned && !menu_deadline && abs(dx) > 85 && abs(dx) > abs(dy)) {
             browse_slot(dx < 0 ? 1 : -1);
-        } else if (!gesture.scrolling && abs(dx) < 15 && abs(dy) < 15) {
+        } else if (!gesture.moved && esp_timer_get_time() - gesture.started_us < tap_max_duration_us) {
             tap_calendar(gesture.start_x, gesture.start_y);
         }
     }
