@@ -246,11 +246,11 @@
     scrollbar-width: thin; scrollbar-color: var(--record-rule) transparent;
   }
   #desk-calendar-samples .desk-tracks li {
-    display: grid; grid-template-columns: 2.65cqw minmax(0, 1fr) auto; gap: .62cqw; align-items: baseline;
+    display: grid; grid-template-columns: 2.65cqw minmax(0, 1fr); gap: .62cqw; align-items: baseline;
     font-size: 1.92cqw; line-height: 1.22; border-bottom: 1px solid color-mix(in srgb, var(--record-rule) 62%, transparent);
     padding: .35cqw .22cqw .35cqw 0; min-height: var(--track-height);
   }
-  #desk-calendar-samples .desk-track-no, #desk-calendar-samples .desk-track-mark { color: var(--record-mut); font-size: .83em; }
+  #desk-calendar-samples .desk-track-no { color: var(--record-mut); font-size: .83em; }
   #desk-calendar-samples .desk-track-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #desk-calendar-samples .desk-provenance { padding: 9px 8px 0; color: var(--desk-mut); font-size: .79rem; line-height: 1.5; }
   #desk-calendar-samples .desk-source-links { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 12px; }
@@ -292,8 +292,8 @@
   let mode = 'albums';
   let day = 0;
 
-  function renderTracks(entry) {
-    tracklist.replaceChildren(...entry.tracks.map((track, index) => {
+  function renderTracks(tracks) {
+    tracklist.replaceChildren(...tracks.map((track, index) => {
       const row = document.createElement('li');
       const number = document.createElement('span');
       const name = document.createElement('span');
@@ -304,13 +304,6 @@
       name.textContent = track;
       name.setAttribute('data-tooltip', track);
       row.append(number, name);
-      if (index === entry.pick) {
-        const mark = document.createElement('span');
-        mark.className = 'desk-track-mark';
-        mark.lang = 'zh-CN';
-        mark.textContent = '先听';
-        row.append(mark);
-      }
       return row;
     }));
     tracklist.scrollTop = 0;
@@ -345,7 +338,7 @@
       find('.desk-album-title').textContent = entry.title;
       find('.desk-album-artist').textContent = entry.artist;
       find('.desk-album-meta').textContent = `${entry.genre} · ${entry.year}`;
-      renderTracks(entry);
+      renderTracks(entry.tracks);
     }
 
     find('.desk-reason').textContent = entry.reason;
