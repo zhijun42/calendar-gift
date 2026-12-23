@@ -2,7 +2,9 @@
 
 给微雪 ESP32-S3-Touch-LCD-7 制作的 800×480 横屏桌面日历。早晚各展示一部电影和一张专辑。电影页以满幅剧照为底，显示日期、片名、年份、类型和幕后趣闻。专辑页左侧是 448×448 的封面，右上角的四张艺人照按 2×2 排列，每张 148×122。照片下方一次显示五首曲目，可上下滑动查看其余曲目。
 
-左滑看下一组，右滑看上一组，每次切换一个早晚时段。轻点电影画面中部进入专辑，轻点封面中部返回电影。专辑页右下角点背景名称可轮换六种背景。
+横向拖动时，当前页和相邻页随手指移动，按住即可停在任意位置。慢拖超过屏幕宽度的 35% 后松手会翻组，短拖会回弹。快速甩动可以提前翻组，动画中再次按下可接着拖动。左滑看下一组，右滑看上一组，每次切换一个早晚时段。
+
+轻点电影画面中部进入专辑，轻点封面中部返回电影。专辑页右下角点背景名称可轮换六种背景。曲目区上下滑动只滚动曲目。照片模式固定展示上次发送的照片。
 
 打包了 [Somewhere](docs/somewhere-map.md) 时，专辑页右下角还有「世界」按钮。早场展示地点，晚场讲相关故事。两张卡右下角的二维码都能打开这个地点的 Apple 地图。轻点画面中部回到电影页。
 
@@ -25,6 +27,16 @@ python3 -m venv .venv
 ```sh
 idf.py build
 ```
+
+在电脑上运行横向拖动测试可检查松手判定、动画中断、黑色间隔和每个像素位置的拼接。
+
+```sh
+cmake -S tests/swipe -B build-swipe-test
+cmake --build build-swipe-test
+ctest --test-dir build-swipe-test --output-on-failure
+```
+
+实板串口发送 `status` 可查看相邻页缓存是否就绪（`adjacent=1/1`）。在日历页发送 `dragtest` 模拟两秒拖动后回弹，也可发送 `dragtest next` 或 `dragtest previous` 测试翻组。`updates` 是拖动期间屏幕开始扫描的新画面数，`late` 记录填充耗时超过一段扫描预算的次数。
 
 没有安装 Chrome 时，可在安装 Python 依赖后运行 `.venv/bin/python -m playwright install chromium`。也可以使用 `CALENDAR_CHROMIUM` 和 `CALENDAR_DIGIT_FONT` 指定浏览器和日期字体的路径。
 
