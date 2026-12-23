@@ -7,6 +7,7 @@
 
 #include "calendar_assets.h"
 #include "photo_server.h"
+#include "somewhere_map.h"
 #include "wifi_station.h"
 #include "wifi_ui.h"
 #include "driver/gpio.h"
@@ -84,7 +85,13 @@ static const album_asset_t *album_layout;
 static nvs_handle_t settings;
 static bool have_settings;
 
-static bool show_album;
+typedef enum {
+    PAGE_FILM,
+    PAGE_ALBUM,
+    PAGE_SOMEWHERE,
+} calendar_page_t;
+
+static calendar_page_t calendar_page = PAGE_FILM;
 static unsigned palette;
 static int browse_slots;
 static int scroll_y;
@@ -288,12 +295,24 @@ static void initialize_calendar(void)
     observed_slot = current_calendar_slot();
 }
 
-static lineup_entry_t select_pair(int64_t slot)
+static unsigned cycle_index(int64_t offset, int count)
 {
-    const int64_t start_day = (CALENDAR_BUILD_EPOCH + CALENDAR_UTC_OFFSET_SECONDS) / seconds_per_day;
-    const int position = (slot - start_day * 2) % calendar_lineup_count;
-    return calendar_lineup[(position + calendar_lineup_count) % calendar_lineup_count];
+    const int position = offset % count;
+    return position < 0 ? position + count : position;
 }
+
+static int64_t lineup_start_day(void)
+{
+    return (CALENDAR_BUILD_EPOCH + CALENDAR_UTC_OFFSET_SECONDS) / seconds_per_day;
+}
+
+#if SOMEWHERE_DAY_COUNT
+static unsigned somewhere_index(int64_t slot)
+{
+    // A location spans two slots, independently of the film/album cycle.
+    return cycle_index(slot / 2 - lineup_start_day(), SOMEWHERE_DAY_COUNT);
+}
+#endif
 
 static uint16_t blend_date_ink(uint16_t pixel, uint16_t ink, unsigned opacity)
 {
@@ -326,7 +345,7 @@ static void draw_date_glyph(image_asset_t glyph, unsigned x, unsigned baseline)
     draw_date_mask(glyph, x, y, 0xffde, 255);
 }
 
-static void draw_film_date(int64_t day)
+static void draw_calendar_date(int64_t day)
 {
     const time_t date_in_timezone = day * seconds_per_day;
     struct tm date;
@@ -383,8 +402,15 @@ static void log_screen(void)
         return;
     }
     const int64_t slot = observed_slot + browse_slots;
+    static const char *const names[] = {[PAGE_FILM] = "film", [PAGE_ALBUM] = "album", [PAGE_SOMEWHERE] = "somewhere"};
+    unsigned card = calendar_page == PAGE_ALBUM ? active_pair.album : active_pair.film;
+#if SOMEWHERE_DAY_COUNT
+    if (calendar_page == PAGE_SOMEWHERE) {
+        card = somewhere_index(slot);
+    }
+#endif
     ESP_LOGI(tag, "screen=%s card=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s film=%u album=%u",
-             show_album ? "album" : "film", show_album ? active_pair.album : active_pair.film,
+             names[calendar_page], card,
              palette, slot / 2, scroll_y, displayed_frames, touch ? "ready" : "absent",
              slot % 2 ? "evening" : "morning", active_pair.film, active_pair.album);
 }
@@ -411,16 +437,36 @@ static void open_calendar_card(void)
         return;
     }
     const int64_t slot = observed_slot + browse_slots;
-    active_pair = select_pair(slot);
+    active_pair = calendar_lineup[cycle_index(slot - lineup_start_day() * 2, calendar_lineup_count)];
     scroll_y = 0;
     album_layout = NULL;
-    if (show_album) {
+    switch (calendar_page) {
+    case PAGE_ALBUM:
         album_layout = &calendar_albums[active_pair.album * calendar_palette_count + palette];
         decode_image(album_layout->plate, plate_pixels, frame_bytes);
         decode_image(album_layout->tracks, track_pixels, tracks_capacity_bytes);
-    } else {
+        break;
+    case PAGE_FILM:
         decode_image(calendar_films[active_pair.film], plate_pixels, frame_bytes);
-        draw_film_date(slot / 2);
+        draw_calendar_date(slot / 2);
+        break;
+    case PAGE_SOMEWHERE: {
+#if SOMEWHERE_DAY_COUNT
+        const unsigned index = somewhere_index(slot);
+        const somewhere_day_t *day = &somewhere_days[index];
+        decode_image(slot % 2 ? day->evening : day->morning, plate_pixels, frame_bytes);
+        draw_calendar_date(slot / 2);
+        if (day->place) {
+            const int inset = SOMEWHERE_MAP_SIDE + SOMEWHERE_MAP_MARGIN;
+            const esp_err_t result = somewhere_map_draw_qr(*day->place, plate_pixels, screen_width, screen_height,
+                                                          screen_width - inset, screen_height - inset, SOMEWHERE_MAP_SIDE);
+            if (result != ESP_OK) {
+                ESP_LOGW(tag, "Somewhere QR unavailable for pair %u: %s", index, esp_err_to_name(result));
+            }
+        }
+#endif
+        break;
+    }
     }
     present_frame();
     log_screen();
@@ -465,17 +511,17 @@ static void browse_slot(int difference)
     }
 }
 
-static void change_page(bool album)
+static void change_page(calendar_page_t page)
 {
-    if (show_album != album) {
-        show_album = album;
+    if (calendar_page != page) {
+        calendar_page = page;
         open_calendar_card();
     }
 }
 
 static void cycle_palette(void)
 {
-    if (show_album) {
+    if (calendar_page == PAGE_ALBUM) {
         palette = (palette + 1) % calendar_palette_count;
         save_setting("palette", palette);
         open_calendar_card();
@@ -517,10 +563,14 @@ static void tap_calendar(int x, int y)
         show_menu();
     } else if (photo_pinned) {
         return;
-    } else if (!show_album) {
-        change_page(true);
-    } else if (contains_point(album_cover, x, y) || contains_point(film_button, x, y)) {
-        change_page(false);
+    } else if (calendar_page == PAGE_FILM) {
+        change_page(PAGE_ALBUM);
+    } else if (calendar_page == PAGE_SOMEWHERE || contains_point(album_cover, x, y) || contains_point(film_button, x, y)) {
+        change_page(PAGE_FILM);
+#if SOMEWHERE_DAY_COUNT
+    } else if (contains_point(somewhere_button, x, y)) {
+        change_page(PAGE_SOMEWHERE);
+#endif
     } else if (contains_point(palette_button, x, y)) {
         cycle_palette();
     }
@@ -616,9 +666,13 @@ static void handle_serial_command(char *command)
     } else if (photo_pinned && strncmp(command, "time ", 5) != 0) {
         log_screen();
     } else if (strcmp(command, "film") == 0) {
-        change_page(false);
+        change_page(PAGE_FILM);
     } else if (strcmp(command, "album") == 0) {
-        change_page(true);
+        change_page(PAGE_ALBUM);
+#if SOMEWHERE_DAY_COUNT
+    } else if (strcmp(command, "somewhere") == 0) {
+        change_page(PAGE_SOMEWHERE);
+#endif
     } else if (strcmp(command, "next") == 0) {
         browse_slot(1);
     } else if (strcmp(command, "previous") == 0) {

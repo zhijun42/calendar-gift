@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "calendar_assets.h"
 #include "somewhere_map.h"
 
 static const somewhere_place_t malibu = {34.036768, -118.676166, "Malibu Pier"};
@@ -42,9 +43,11 @@ static void check_urls(void)
     }
 }
 
-static void check_render(void)
+static void check_render(int side, int margin, int quiet, const char *filename)
 {
-    enum { width = 800, height = 480, side = 152, left = 632, top = 312, background = 0x546a };
+    enum { width = 800, height = 480, background = 0x546a };
+    const int left = width - margin - side;
+    const int top = height - margin - side;
     static uint16_t pixels[height * width];
     for (size_t i = 0; i < width * height; ++i) {
         pixels[i] = background;
@@ -60,7 +63,7 @@ static void check_render(void)
     assert(somewhere_map_draw_qr(place, pixels, width, height, 0, 0, side) == ESP_ERR_INVALID_SIZE);
     assert(somewhere_map_draw_qr(malibu, pixels, width, height, left, top, side) == ESP_OK);
 
-    FILE *preview = fopen("malibu.pgm", "wb");
+    FILE *preview = fopen(filename, "wb");
     assert(preview);
     fprintf(preview, "P5\n%d %d\n255\n", side, side);
     int black = 0;
@@ -73,7 +76,7 @@ static void check_render(void)
                 continue;
             }
             assert(pixel == 0 || pixel == 0xffff);
-            if (u < 12 || u >= side - 12 || v < 12 || v >= side - 12) {
+            if (u < quiet || u >= side - quiet || v < quiet || v >= side - quiet) {
                 assert(pixel == 0xffff);
             }
             black += pixel == 0;
@@ -81,6 +84,11 @@ static void check_render(void)
         }
     }
     assert(black > 0);
+    if (side == 86) {
+        // A one-pixel pitch would leave over 20 pixels of blank space on each side.
+        assert(pixels[(top + quiet) * width + left + quiet] == 0);
+        assert(pixels[(top + quiet) * width + left + side - quiet - 1] == 0);
+    }
     assert(fclose(preview) == 0);
 }
 
@@ -91,7 +99,8 @@ int main(int argc, char **argv)
         check_urls();
     } else {
         assert(!strcmp(argv[1], "render"));
-        check_render();
+        check_render(152, 16, 12, "malibu.pgm");
+        check_render(SOMEWHERE_MAP_SIDE, SOMEWHERE_MAP_MARGIN, 8, "screen.pgm");
     }
     return 0;
 }

@@ -63,12 +63,24 @@ static void draw_modules(esp_qrcode_handle_t qr, void *context)
     qr_target_t *target = context;
     const int modules = esp_qrcode_get_size(qr);
     // The photo may be dark or textured, so the four-module quiet zone must be opaque.
-    const int scale = target->side / (modules + 8);
+    const int quiet = 4;
+    const int total = modules + 2 * quiet;
+    const int scale = target->side / total;
     if (!scale) {
         target->result = ESP_ERR_INVALID_SIZE;
         return;
     }
-    const int margin = (target->side - modules * scale) / 2;
+    int span = modules * scale;
+    int margin = (target->side - span) / 2;
+    if (scale == 1 && margin > quiet) {
+        // Rounding the pitch down to one pixel wastes nearly half a small symbol.
+        margin = (quiet * target->side + total - 1) / total;
+        span = target->side - 2 * margin;
+    }
+    int edges[modules + 1];
+    for (int i = 0; i <= modules; ++i) {
+        edges[i] = margin + (i * span + modules / 2) / modules;
+    }
     for (int y = 0; y < target->side; ++y) {
         memset(target->origin + y * target->stride, 0xff, target->side * sizeof(uint16_t));
     }
@@ -77,9 +89,9 @@ static void draw_modules(esp_qrcode_handle_t qr, void *context)
             if (!esp_qrcode_get_module(qr, x, y)) {
                 continue;
             }
-            uint16_t *row = target->origin + (margin + y * scale) * target->stride + margin + x * scale;
-            for (int dy = 0; dy < scale; ++dy) {
-                memset(row + dy * target->stride, 0, scale * sizeof(uint16_t));
+            for (int row = edges[y]; row < edges[y + 1]; ++row) {
+                memset(target->origin + row * target->stride + edges[x], 0,
+                       (edges[x + 1] - edges[x]) * sizeof(uint16_t));
             }
         }
     }

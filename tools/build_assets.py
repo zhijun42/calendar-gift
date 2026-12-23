@@ -1,7 +1,9 @@
 import argparse
+import base64
 from datetime import datetime
 from io import BytesIO
 import json
+import math
 from pathlib import Path
 import os
 import random
@@ -16,6 +18,8 @@ MAC_CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 MAC_FONTS = Path("/System/Library/Fonts/Supplemental")
 MAC_AVENIR = MAC_FONTS.parent / "Avenir Next.ttc"
 SCREEN = (800, 480)
+MAP_SIDE = 86
+MAP_MARGIN = 16
 PALETTES = ("ivory", "blue", "ink", "speckles", "clouds", "sea")
 
 FIRMWARE_STYLE = """
@@ -85,21 +89,32 @@ class AssetPack:
         return self.add(jpeg_bytes(png, (width, height)), width, height)
 
 
-def album_touch_regions(page):
+def album_touch_regions(page, has_somewhere):
     return page.locator(".desk-screen").evaluate(
-        """screen => {
+        """(screen, hasSomewhere) => {
+          if (hasSomewhere) {
+            const controls = screen.querySelector('.desk-modes');
+            const button = document.createElement('button');
+            button.textContent = '世界';
+            button.className = 'somewhere';
+            controls.append(button);
+            controls.style.gridTemplateColumns = 'repeat(4, minmax(0, 1fr))';
+          }
           const origin = screen.getBoundingClientRect();
           function bounds(selector) {
             const box = screen.querySelector(selector).getBoundingClientRect();
             return [box.left - origin.left, box.top - origin.top,
                     box.right - origin.left, box.bottom - origin.top].map(Math.round);
           }
-          return {
+          const regions = {
             album_cover: bounds('.desk-cover-art'),
             palette_button: bounds('.desk-cycle'),
             film_button: bounds('[data-mode="films"]')
           };
-        }"""
+          if (hasSomewhere) regions.somewhere_button = bounds('.somewhere');
+          return regions;
+        }""",
+        has_somewhere,
     )
 
 
@@ -191,6 +206,52 @@ def render_album(page, assets, day, palette):
     return f"{{{cover}, {strip}, {metrics['x']}, {metrics['y']}, {metrics['height']}}}"
 
 
+def location_literal(location):
+    if location is None:
+        return "NULL"
+    latitude = location["latitude"]
+    longitude = location["longitude"]
+    for value, limit in ((latitude, 90), (longitude, 180)):
+        if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > limit:
+            raise ValueError(f"Expected a coordinate between {-limit} and {limit}")
+    name = location.get("name", "")
+    if not isinstance(name, str) or not name.isprintable():
+        raise ValueError("Expected a printable place name")
+    return f'&(const somewhere_place_t){{{latitude:.6f}, {longitude:.6f}, {json.dumps(name, ensure_ascii=False)}}}'
+
+
+def render_somewhere(page, assets, directory):
+    if directory is None:
+        return []
+    days = json.loads((directory / "cards.json").read_text(encoding="utf-8"))
+    location_file = directory / "locations.json"
+    locations = json.loads(location_file.read_text(encoding="utf-8")) if location_file.exists() else {}
+    page.set_content((Path(__file__).parent / "somewhere-card.html").read_text(encoding="utf-8"))
+
+    def image_url(card):
+        data = (directory / "images" / (card["id"] + ".webp")).read_bytes()
+        return "data:image/webp;base64," + base64.b64encode(data).decode("ascii")
+
+    rows = []
+    for day in days:
+        morning = day["morning"]
+        location = locations.get(morning["id"])
+        place = location_literal(location)
+        plates = []
+        for card in (morning, day["evening"]):
+            is_cover = card["layout"] == "cover"
+            page.evaluate("args => render(args)", {
+                "card": card,
+                "scene": image_url(morning if is_cover else card),
+                "cover": image_url(card) if is_cover else None,
+                "mapInset": MAP_SIDE + 2 * MAP_MARGIN if location else 0,
+            })
+            plates.append(assets.add_jpeg(page.locator("article").screenshot(), *SCREEN))
+        rows.append(f"{{{plates[0]}, {plates[1]}, {place}}}")
+    print(f"Rendered {len(rows)} Somewhere pairs", flush=True)
+    return rows
+
+
 def render_frame_ui(page, assets, regions):
     page.set_content((Path(__file__).parent / "frame-ui.html").read_text(encoding="utf-8"))
     page.evaluate("document.fonts.ready")
@@ -244,6 +305,7 @@ def main():
     parser = argparse.ArgumentParser(description="Render the desk calendar preview into firmware assets.")
     parser.add_argument("--preview", type=Path, help="Path to a local preview HTML fragment.")
     parser.add_argument("--layouts", type=Path, help="Optional local crop, placement and schedule JSON.")
+    parser.add_argument("--somewhere", type=Path, help="Somewhere directory with cards.json, images and optional locations.json.")
     args = parser.parse_args()
     local_preview = ROOT / "preview.html"
     preview = args.preview or (local_preview if local_preview.is_file() else ROOT / "examples" / "preview.html")
@@ -252,6 +314,9 @@ def main():
         local_layouts if preview.resolve() == local_preview and local_layouts.is_file() else None
     )
     settings = json.loads(layout_file.read_text(encoding="utf-8")) if layout_file else {}
+    somewhere_dir = args.somewhere
+    if somewhere_dir is None and preview.resolve() == local_preview and (ROOT / "somewhere.local/cards.json").is_file():
+        somewhere_dir = ROOT / "somewhere.local"
     chromium = os.environ.get("CALENDAR_CHROMIUM") or (str(MAC_CHROME) if MAC_CHROME.is_file() else None)
 
     assets = AssetPack()
@@ -264,6 +329,7 @@ def main():
         page = chrome.new_page(
             viewport={"width": 1024, "height": 1140}, device_scale_factor=1, color_scheme="light"
         )
+        somewhere = render_somewhere(page, assets, somewhere_dir)
         page.set_content(
             f"<html lang='zh-CN'><body style='margin:0'>{fragment}{film_template}"
             f"<style>{FIRMWARE_STYLE}</style></body></html>"
@@ -278,7 +344,7 @@ def main():
             print(f"Rendered {design['title']}: {design['placement']}", flush=True)
         page.locator('[data-mode="albums"]').click()
         await_images(page)
-        regions = album_touch_regions(page)
+        regions = album_touch_regions(page, bool(somewhere))
         for day in range(len(catalog["albums"])):
             for palette in PALETTES:
                 albums.append(render_album(page, assets, day, palette))
@@ -296,9 +362,13 @@ def main():
     now = datetime.now().astimezone()
     with (MAIN / "calendar_assets.h").open("w") as header:
         header.write(
-            "#pragma once\n#include <stdint.h>\n"
+            '#pragma once\n#include <stddef.h>\n#include <stdint.h>\n#include "somewhere_place.h"\n'
             f"#define WIFI_GLYPH_OFFSET {glyph_offset}\n"
+            f"#define SOMEWHERE_DAY_COUNT {len(somewhere)}\n"
+            f"#define SOMEWHERE_MAP_SIDE {MAP_SIDE}\n"
+            f"#define SOMEWHERE_MAP_MARGIN {MAP_MARGIN}\n"
             "typedef struct { uint32_t offset, bytes; uint16_t width, height; } image_asset_t;\n"
+            "typedef struct { image_asset_t morning, evening; const somewhere_place_t *place; } somewhere_day_t;\n"
             "typedef struct { image_asset_t plate, tracks; uint16_t x, y, view_height; } album_asset_t;\n"
             "typedef struct { uint16_t left, top, right, bottom; } touch_region_t;\n"
             "typedef struct { unsigned film, album; } lineup_entry_t;\n"
@@ -311,13 +381,15 @@ def main():
             header.write(f"static const touch_region_t {name} = {{{left}, {top}, {right}, {bottom}}};\n")
         for name, image in ui.items():
             header.write(f"static const image_asset_t ui_{name} = {image};\n")
+        if somewhere:
+            write_table(header, "somewhere_days", "somewhere_day_t", somewhere)
         write_table(header, "calendar_films", "image_asset_t", films)
         write_table(header, "calendar_albums", "album_asset_t", albums)
         write_table(header, "calendar_lineup", "lineup_entry_t", [f"{{{film}, {album}}}" for film, album in lineup])
         write_table(header, "calendar_date_digits", "image_asset_t", digits)
         write_table(header, "calendar_date_months", "image_asset_t", months)
     (MAIN / "calendar_assets.bin").write_bytes(assets.content)
-    print(f"Packed {len(assets.content):,} bytes for {len(films) + len(albums)} screen layouts and {len(lineup)} pairs")
+    print(f"Packed {len(assets.content):,} bytes for {len(films) + len(albums) + 2 * len(somewhere)} screen layouts and {len(lineup)} film/album pairs")
 
 
 if __name__ == "__main__":

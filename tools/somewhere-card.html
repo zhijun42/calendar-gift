@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  article {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    width: 800px;
+    height: 480px;
+    background: #141618;
+    color: #fffaf2;
+    font-family: "Avenir Next", -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    text-shadow: 0 1px 4px rgb(12 10 8 / .82);
+  }
+  .scene {
+    position: absolute;
+    z-index: -2;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  article::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background:
+      radial-gradient(ellipse 37% 34% at 95% 0%, rgb(18 15 11 / .50), transparent 91%),
+      linear-gradient(to top, rgb(15 13 11 / .86), rgb(15 13 11 / .64) 22%, rgb(15 13 11 / .16) 42%, transparent 55%);
+  }
+  .copy {
+    position: absolute;
+    left: 34px;
+    bottom: 33px;
+    right: max(94px, var(--map-inset));
+    display: grid;
+    gap: 9px;
+  }
+  header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px }
+  h2 {
+    font: 700 35px/1.18 "Songti SC", "Noto Serif CJK SC", "SimSun", Georgia, serif;
+    letter-spacing: -.025em;
+  }
+  h2.bracketed { margin-left: -.45em }
+  .detail { font-size: 16px; line-height: 1.32 }
+  .text { font-size: 20px; line-height: 1.51; font-weight: 500; text-wrap: pretty }
+  [data-layout="split"] .scene { height: 119%; top: -10% }
+  [data-layout="split"] .copy { top: 38px; align-content: space-between }
+  [data-layout="split"] header { max-width: 562px }
+  [data-layout="split"]::before {
+    background: linear-gradient(180deg, rgb(6 16 24 / .68), rgb(6 16 24 / .13) 21%, transparent 37%,
+      transparent 54%, rgb(11 13 15 / .49) 68%, rgb(11 13 15 / .85) 100%);
+  }
+  [data-layout="top"] .copy { top: 30px; bottom: auto; width: 576px }
+  [data-layout="top"]::before {
+    background: linear-gradient(180deg, rgb(11 18 14 / .85), rgb(11 18 14 / .59) 22%, rgb(11 18 14 / .19) 36%, transparent 54%);
+  }
+  [data-layout="top"] .scene.square {
+    width: calc(100% - var(--map-inset) / 2);
+    mask-image: linear-gradient(to left, transparent, #000 14%);
+  }
+  .cover { position: absolute; left: 0; top: 0; height: 100%; width: 356px; object-fit: contain; background: #f7f5ee }
+  [data-layout="cover"]::before {
+    background: linear-gradient(90deg, rgb(14 23 29 / .80), rgb(14 23 29 / .10) 92%),
+      linear-gradient(to top, rgb(12 16 21 / .93), rgb(12 16 21 / .69) 48%, rgb(12 16 21 / .23));
+  }
+  [data-layout="cover"] .copy { left: 392px; right: 34px; bottom: max(37px, var(--map-inset)); gap: 13px }
+  [data-layout="cover"] header { display: grid; gap: 7px }
+  [data-layout="cover"] h2 { font-size: 31px }
+</style>
+<article>
+  <img class="scene" alt="">
+  <img class="cover" alt="" hidden>
+  <div class="copy">
+    <header>
+      <h2></h2>
+      <p class="detail"></p>
+    </header>
+    <p class="text"></p>
+  </div>
+</article>
+<script>
+  async function render({card, scene, cover, mapInset}) {
+    const frame = document.querySelector('article');
+    frame.dataset.layout = card.layout;
+    frame.style.setProperty('--map-inset', mapInset + 'px');
+    const photo = frame.querySelector('.scene');
+    photo.style.objectPosition = card.focus || 'center';
+    photo.src = scene;
+    const magazine = frame.querySelector('.cover');
+    magazine.hidden = !cover;
+    if (cover) magazine.src = cover;
+    const title = frame.querySelector('h2');
+    title.textContent = card.title;
+    title.classList.toggle('bracketed', card.title.startsWith('《'));
+    frame.querySelector('.detail').textContent = card.detail;
+    frame.querySelector('.text').textContent = card.text;
+    await photo.decode();
+    photo.classList.toggle('square', mapInset > 0 && photo.naturalWidth === photo.naturalHeight);
+    if (cover) await magazine.decode();
+    await document.fonts.ready;
+    for (const element of frame.querySelectorAll('header, .text')) {
+      const box = element.getBoundingClientRect();
+      if (box.top < 0 || box.bottom > 480 || element.scrollWidth > element.clientWidth ||
+          (box.top < 100 && box.right > 610) ||
+          (box.right > 800 - mapInset && box.bottom > 480 - mapInset)) {
+        throw new Error('Somewhere caption outside reserved area: ' + card.id);
+      }
+    }
+  }
+</script>
+</html>

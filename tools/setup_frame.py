@@ -66,7 +66,7 @@ def main():
         port.port = args.port
         port.dtr = port.rts = False
         port.open()
-        wait_for(port, r"desk_calendar: screen=(film|album|photo) ", 12, probe=True)
+        wait_for(port, r"desk_calendar: screen=(film|album|somewhere|photo) ", 12, probe=True)
         port.write(f"wifi {ssid.hex()} {password.hex()}\n".encode())
         wait_for(port, "Wi-Fi configuration saved", 22)
         print("Configuration verified and saved.", flush=True)
