@@ -18,6 +18,7 @@
 #include "esp_lcd_panel_rgb.h"
 #include "esp_lcd_touch_gt911.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -61,8 +62,7 @@ typedef struct {
 } serial_input_t;
 
 static const char *tag = "desk_calendar";
-extern const uint8_t artwork[] asm("_binary_calendar_assets_bin_start");
-extern const uint8_t artwork_end[] asm("_binary_calendar_assets_bin_end");
+static const uint8_t *artwork;
 
 static esp_lcd_panel_handle_t panel;
 static esp_lcd_touch_handle_t touch;
@@ -198,9 +198,19 @@ static void initialize_display(void)
     ESP_ERROR_CHECK(plate_pixels && track_pixels ? ESP_OK : ESP_ERR_NO_MEM);
 }
 
+static void map_artwork(void)
+{
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "artwork");
+    ESP_ERROR_CHECK(part && part->size >= ARTWORK_BYTES ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    esp_partition_mmap_handle_t mapping;
+    const void *start;
+    ESP_ERROR_CHECK(esp_partition_mmap(part, 0, ARTWORK_BYTES, ESP_PARTITION_MMAP_DATA, &start, &mapping));
+    artwork = start;
+}
+
 static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
 {
-    ESP_ERROR_CHECK(image.offset + image.bytes <= (size_t)(artwork_end - artwork) ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    ESP_ERROR_CHECK(image.offset + image.bytes <= ARTWORK_BYTES ? ESP_OK : ESP_ERR_INVALID_SIZE);
     esp_jpeg_image_cfg_t config = {
         .indata = (uint8_t *)(artwork + image.offset),
         .indata_size = image.bytes,
@@ -545,6 +555,7 @@ void app_main(void)
         return;
     }
     initialize_calendar();
+    map_artwork();
     initialize_display();
     open_calendar_card();
     const uint8_t lines = expander_sd_idle | expander_lcd_power | expander_lcd_reset |

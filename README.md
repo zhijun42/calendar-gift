@@ -22,7 +22,7 @@ idf.py build
 
 没有安装 Chrome 时，可在安装 Python 依赖后运行 `.venv/bin/python -m playwright install chromium`。也可以使用 `CALENDAR_CHROMIUM` 和 `CALENDAR_DIGIT_FONT` 指定浏览器和日期字体的路径。
 
-仓库示例包含五组虚构电影和专辑，供检查排版与交互。可以从 `examples/preview.html` 复制一份到项目根目录的 `preview.html`，替换嵌入的内容数据和图片，再运行 `.venv/bin/python tools/build_assets.py --preview preview.html`。每次重新生成素材后，运行 `idf.py build` 将它们编入固件。
+仓库示例包含五组虚构电影和专辑，供检查排版与交互。可以从 `examples/preview.html` 复制一份到项目根目录的 `preview.html`，替换嵌入的内容数据和图片，再运行 `.venv/bin/python tools/build_assets.py --preview preview.html`。每次重新生成素材后，运行 `idf.py build`，再用完整的 `idf.py flash` 同步程序、分区表和素材。
 
 新增电影、配置裁切和落字、安排早晚配对，请看[电影卡制作流程](docs/movie-card-workflow.md)。
 
@@ -39,6 +39,8 @@ idf.py -p /dev/cu.usbmodemXXXX flash
 ```
 
 如果自动进入下载模式失败，保持数据线连接，按住 BOOT，点按并松开 RESET，再松开 BOOT。固件通过 UART1 输出启动日志。
+
+从旧版升级时需要完整烧录。仅烧录应用会遗漏新的分区表和素材。正常 `flash` 会保留配网信息和照片，整片擦除会清空它们。
 
 ## 时间
 
