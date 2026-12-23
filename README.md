@@ -38,6 +38,10 @@ ctest --test-dir build-swipe-test --output-on-failure
 
 实板串口发送 `status` 可查看相邻页缓存是否就绪（`adjacent=1/1`）。在日历页发送 `dragtest` 模拟两秒拖动后回弹，也可发送 `dragtest next` 或 `dragtest previous` 测试翻组。`updates` 是拖动期间屏幕开始扫描的新画面数，`late` 记录填充耗时超过一段扫描预算的次数。
 
+## microSD 内容池
+
+使用 [Pack 构建与安装流程](tests/packs/README.md)准备 SD 卡后，可以启用[随机内容池](tests/pool/README.md)。设备每天选取一个 Pack，锁定当天早晚六页，轮内不重复。展示历史保存在卡上，串口发送 `history` 可查询。普通 Flash 构建不读取内容池。
+
 没有安装 Chrome 时，可在安装 Python 依赖后运行 `.venv/bin/python -m playwright install chromium`。也可以使用 `CALENDAR_CHROMIUM` 和 `CALENDAR_DIGIT_FONT` 指定浏览器和日期字体的路径。
 
 仓库示例包含五组虚构电影和专辑，供检查排版与交互。可以从 `examples/preview.html` 复制一份到项目根目录的 `preview.html`，替换嵌入的内容数据和图片，再运行 `.venv/bin/python tools/build_assets.py --preview preview.html`。每次重新生成素材后，运行 `idf.py build`，再用完整的 `idf.py flash` 同步程序、分区表和素材。

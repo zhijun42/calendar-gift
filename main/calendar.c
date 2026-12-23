@@ -10,6 +10,10 @@
 #include "pack_sd.h"
 #include "esp_crc.h"
 #endif
+#ifdef CALENDAR_PACK_POOL
+#include "pack_player.h"
+#include "esp_netif_sntp.h"
+#endif
 #include "photo_server.h"
 #include "somewhere_map.h"
 #include "swipe.h"
@@ -104,6 +108,9 @@ typedef struct {
     int64_t slot;
     calendar_page_t page;
     unsigned palette;
+#ifdef CALENDAR_PACK_TEST
+    unsigned number;
+#endif
 } card_key_t;
 
 typedef struct {
@@ -133,6 +140,9 @@ static unsigned palette;
 static int browse_slots;
 static int scroll_y;
 static int64_t observed_slot;
+#ifdef CALENDAR_POOL_SANDBOX
+static int64_t test_slot;
+#endif
 static lineup_entry_t active_pair;
 static unsigned displayed_frames;
 
@@ -361,6 +371,11 @@ static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
 
 static int64_t current_calendar_slot(void)
 {
+#ifdef CALENDAR_POOL_SANDBOX
+    if (test_slot) {
+        return test_slot;
+    }
+#endif
     const int64_t local_seconds = (int64_t)time(NULL) + CALENDAR_UTC_OFFSET_SECONDS;
     const int64_t seconds_since_morning = local_seconds - morning_hour * 3600;
     const bool is_evening = seconds_since_morning % seconds_per_day >= (evening_hour - morning_hour) * 3600;
@@ -427,10 +442,14 @@ static int64_t lineup_start_day(void)
 }
 
 #if SOMEWHERE_DAY_COUNT
-static unsigned somewhere_index(int64_t slot)
+static unsigned somewhere_index(card_key_t key)
 {
-    // A location spans two slots, independently of the film/album cycle.
-    return cycle_index(slot / 2 - lineup_start_day(), SOMEWHERE_DAY_COUNT);
+#ifdef CALENDAR_PACK_POOL
+    if (key.number) {
+        return (key.number - 1) % SOMEWHERE_DAY_COUNT;
+    }
+#endif
+    return cycle_index(key.slot / 2 - lineup_start_day(), SOMEWHERE_DAY_COUNT);
 }
 #endif
 
@@ -527,12 +546,12 @@ static void log_screen(void)
         ESP_LOGI(tag, "screen=photo frames=%u", displayed_frames);
         return;
     }
-    const int64_t slot = observed_slot + browse_slots;
+    const int64_t slot = current.key.slot;
     static const char *const names[] = {[PAGE_FILM] = "film", [PAGE_ALBUM] = "album", [PAGE_SOMEWHERE] = "somewhere"};
     unsigned card = calendar_page == PAGE_ALBUM ? active_pair.album : active_pair.film;
 #if SOMEWHERE_DAY_COUNT
     if (calendar_page == PAGE_SOMEWHERE) {
-        card = somewhere_index(slot);
+        card = somewhere_index(current.key);
     }
 #endif
     ESP_LOGI(tag, "screen=%s card=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s film=%u album=%u",
@@ -569,7 +588,7 @@ static bool decode_pack(card_t *card, somewhere_place_t *place, char *label)
     unsigned image = key.page == PAGE_FILM ? 0 : key.page == PAGE_SOMEWHERE ? 1 : 2 + 2 * key.palette;
     int64_t start = esp_timer_get_time();
     pack_page_t page = {0};
-    if (!pack_sd_read(key.slot / 2 - lineup_start_day(), key.slot % 2, image, &page)) {
+    if (!pack_sd_read(key.number, key.slot % 2, image, &page)) {
         return false;
     }
     unsigned read_ms = (esp_timer_get_time() - start) / 1000;
@@ -594,10 +613,20 @@ static bool decode_pack(card_t *card, somewhere_place_t *place, char *label)
 }
 #endif
 
+static int64_t content_offset(card_key_t key)
+{
+#ifdef CALENDAR_PACK_POOL
+    if (key.number) {
+        return 2LL * (key.number - 1) + key.slot % 2;
+    }
+#endif
+    return key.slot - lineup_start_day() * 2;
+}
+
 static void render_card(card_t *card)
 {
     const int64_t slot = card->key.slot;
-    const lineup_entry_t pair = calendar_lineup[cycle_index(slot - lineup_start_day() * 2, calendar_lineup_count)];
+    const lineup_entry_t pair = calendar_lineup[cycle_index(content_offset(card->key), calendar_lineup_count)];
     card->album = (album_asset_t){0};
     somewhere_place_t place = {0};
     bool from_sd = false;
@@ -621,7 +650,8 @@ static void render_card(card_t *card)
             break;
         case PAGE_SOMEWHERE: {
 #if SOMEWHERE_DAY_COUNT
-            const somewhere_day_t *day = &somewhere_days[somewhere_index(slot)];
+            unsigned index = somewhere_index(card->key);
+            const somewhere_day_t *day = &somewhere_days[index];
             decode_image(slot % 2 ? day->evening : day->morning, card->pixels, frame_bytes);
             if (day->place) {
                 place = *day->place;
@@ -662,12 +692,25 @@ static void decode_neighbors(void *arg)
 
 static card_key_t key_for(int step)
 {
-    return (card_key_t){observed_slot + browse_slots + step, calendar_page, palette};
+    card_key_t key = {.slot = observed_slot + browse_slots + step, .page = calendar_page, .palette = palette};
+#ifdef CALENDAR_PACK_POOL
+    uint32_t day = key.slot / 2;
+    key.number = player_view((int64_t)day - observed_slot / 2, &day);
+    key.slot = 2LL * day + key.slot % 2;
+#elif defined(CALENDAR_PACK_TEST)
+    key.number = 1 + cycle_index(key.slot / 2 - lineup_start_day(), pack_sd_count());
+#endif
+    return key;
 }
 
 static bool matches(const card_t *card, int step)
 {
     card_key_t key = key_for(step);
+#ifdef CALENDAR_PACK_TEST
+    if (card->key.number != key.number) {
+        return false;
+    }
+#endif
     return card->valid && card->key.slot == key.slot && card->key.page == key.page && card->key.palette == key.palette;
 }
 
@@ -753,14 +796,10 @@ static void prefetch(void)
     xQueueSend(decode_queue, &card, portMAX_DELAY);
 }
 
-static void open_calendar_card(void)
+static void load_current(void)
 {
-    if (photo_pinned) {
-        return;
-    }
-    cancel_swipe();
     card_key_t key = key_for(0);
-    active_pair = calendar_lineup[cycle_index(key.slot - lineup_start_day() * 2, calendar_lineup_count)];
+    active_pair = calendar_lineup[cycle_index(content_offset(key), calendar_lineup_count)];
     scroll_y = 0;
     card_t *hit = cached(0);
     if (hit) {
@@ -778,6 +817,44 @@ static void open_calendar_card(void)
         current.key = key;
         render_card(&current);
         current.valid = true;
+    }
+}
+
+static void open_calendar_card(void)
+{
+    if (photo_pinned) {
+        return;
+    }
+    cancel_swipe();
+#ifdef CALENDAR_PACK_POOL
+    // A decoded neighbor or manual preview must never consume a Pack.
+    if (use_packs && !browse_slots && !wifi_ui_active() && !menu_deadline) {
+        for (;;) {
+            player_choose(observed_slot / 2);
+            load_current();
+            if (!player_pending()) {
+                break;
+            }
+            if (!current.pack) {
+                player_reject(current.key.number);
+                continue;
+            }
+            if (!player_commit()) {
+                release_neighbors();
+                use_packs = false;
+                load_current();
+            }
+#ifndef CALENDAR_POOL_SANDBOX
+            else {
+                save_setting("epoch", time(NULL));
+            }
+#endif
+            break;
+        }
+    } else
+#endif
+    {
+        load_current();
     }
     if (!wifi_ui_active() && !menu_deadline) {
         center_pixels = current.pixels;
@@ -1036,8 +1113,14 @@ static void pack_test_command(const char *command)
         release_neighbors();
         const bool ok = pack_sd_install(artwork, ARTWORK_BYTES, !strcmp(command, "packinstall"));
         use_packs = ok;
+#ifdef CALENDAR_PACK_POOL
+        if (ok && !strcmp(command, "packinstall")) {
+            use_packs = player_open(have_settings ? settings : 0);
+            browse_slots = 0;
+        }
+#endif
         open_calendar_card();
-        ESP_LOGI(tag, "%s result=%s", command, ok ? "OK" : "FAIL");
+        ESP_LOGI(tag, "%s result=%s", command, use_packs ? "OK" : "FAIL");
     } else if (!strcmp(command, "packflash") || !strcmp(command, "packsd")) {
         release_neighbors();
         use_packs = packs_mounted && !strcmp(command, "packsd");
@@ -1083,6 +1166,30 @@ static void pack_test_command(const char *command)
 
 static void handle_serial_command(char *command)
 {
+#ifdef CALENDAR_PACK_POOL
+    if (!strcmp(command, "poolinfo") || !strcmp(command, "history")) {
+        player_status(!strcmp(command, "history"));
+        return;
+    }
+#ifdef CALENDAR_POOL_SANDBOX
+    if (!strncmp(command, "poolslot ", 9)) {
+        char *end;
+        int64_t slot = strtoll(command + 9, &end, 10);
+        if (!*end && slot >= 40000 && slot < 60000) {
+            test_slot = slot;
+            observed_slot = slot;
+            browse_slots = 0;
+            open_calendar_card();
+        }
+        return;
+    }
+    if (!strcmp(command, "pooltorn")) {
+        release_neighbors();
+        player_test_torn_write();
+        return;
+    }
+#endif
+#endif
 #ifdef CALENDAR_PACK_TEST
     if (!strncmp(command, "pack", 4)) {
         pack_test_command(command);
@@ -1191,6 +1298,20 @@ void app_main(void)
     if (i2c_master_transmit(expander_output, &lines, 1, 50) == ESP_OK) {
         packs_mounted = pack_sd_mount() == ESP_OK;
         use_packs = packs_mounted;
+#ifdef CALENDAR_PACK_POOL
+        use_packs = packs_mounted && player_open(have_settings ? settings : 0);
+#ifdef CALENDAR_POOL_SANDBOX
+        test_slot = player_test_boot_slot();
+        observed_slot = test_slot;
+#else
+        // Power may have failed between the SD commit and the clock checkpoint.
+        uint32_t last = player_last_day();
+        if (last && observed_slot / 2 < last) {
+            set_calendar_time((int64_t)last * seconds_per_day + morning_hour * 3600 - CALENDAR_UTC_OFFSET_SECONDS);
+            observed_slot = current_calendar_slot();
+        }
+#endif
+#endif
     }
     if (!packs_mounted) {
         lines |= expander_sd_idle;
@@ -1232,6 +1353,15 @@ void app_main(void)
         prefetch();
         update_swipe(esp_timer_get_time());
         station_poll();
+#if defined(CALENDAR_PACK_POOL) && !defined(CALENDAR_POOL_SANDBOX)
+        static bool clock_started;
+        if (!clock_started && station_view()->connected[0]) {
+            esp_sntp_config_t clock_config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+            clock_config.wait_for_sync = false;
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_sntp_init(&clock_config));
+            clock_started = true;
+        }
+#endif
         if (wifi_ui_refresh(esp_timer_get_time() / 1000)) {
             present_frame();
         } else if (menu_deadline && esp_timer_get_time() >= menu_deadline) {
@@ -1239,10 +1369,12 @@ void app_main(void)
             present_frame();
         }
         const int64_t latest_slot = current_calendar_slot();
-        if (latest_slot != observed_slot) {
+        if (latest_slot != observed_slot && !wifi_ui_active() && !menu_deadline) {
             observed_slot = latest_slot;
             browse_slots = 0;
+#ifndef CALENDAR_POOL_SANDBOX
             save_setting("epoch", time(NULL));
+#endif
             open_calendar_card();
         }
         vTaskDelay(pdMS_TO_TICKS(swipe.dragging || swipe.settling || gesture.down ? 6 : 12));

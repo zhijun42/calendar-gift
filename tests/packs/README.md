@@ -1,6 +1,6 @@
 # 第二阶段实板测试 · 从 microSD 播放六页 Pack
 
-测试目标是确认真实素材能从卡上读取、解码、叠加日期和二维码，再参与现有横向拖动、回弹与曲目滚动。仅启用 `CALENDAR_PACK_DIR` 的构建会挂载卡、读取 Pack 并提供测试串口命令。普通构建仍从 Flash 读取素材。
+测试目标是确认真实素材能从卡上读取、解码、叠加日期和二维码，再参与现有横向拖动、回弹与曲目滚动。仅启用 `CALENDAR_PACK_DIR` 的构建会挂载卡、读取 Pack 并提供测试串口命令。普通构建仍从 Flash 读取素材。下列命令用 `CALENDAR_PACK_POOL=OFF` 复现第二阶段的固定顺序。[第三阶段](../pool/README.md)启用随机抽取与展示历史。
 
 ## 实测结果
 
@@ -29,14 +29,14 @@
 ```sh
 .venv/bin/python tools/build_packs.py
 .venv/bin/python -m unittest discover -s tests/packs -v
-idf.py -B build-packs/firmware -D SDKCONFIG="$PWD/build-packs/firmware/sdkconfig" -D CALENDAR_PACK_DIR="$PWD/build-packs/content" build
+idf.py -B build-packs/firmware -D SDKCONFIG="$PWD/build-packs/firmware/sdkconfig" -D CALENDAR_PACK_DIR="$PWD/build-packs/content" -D CALENDAR_PACK_POOL=OFF build
 ```
 
 第一次测试前核对板型、备份原程序，确认设备分区表和 Flash 素材与构建输入一致。下列 `app-flash` 会更新应用分区，`install` 会在 microSD 的 `/LCD7P2/` 下创建文件。换成实际串口，不要在其他程序占用设备时运行。
 
 ```sh
 PORT=/dev/cu.usbmodemXXXX
-idf.py -B build-packs/firmware -D SDKCONFIG="$PWD/build-packs/firmware/sdkconfig" -D CALENDAR_PACK_DIR="$PWD/build-packs/content" -p "$PORT" app-flash
+idf.py -B build-packs/firmware -D SDKCONFIG="$PWD/build-packs/firmware/sdkconfig" -D CALENDAR_PACK_DIR="$PWD/build-packs/content" -D CALENDAR_PACK_POOL=OFF -p "$PORT" app-flash
 .venv/bin/python tests/packs/check.py --port "$PORT" install
 .venv/bin/python tests/packs/check.py --port "$PORT" verify
 .venv/bin/python tests/packs/check.py --port "$PORT" compare
@@ -51,6 +51,6 @@ idf.py -B build-packs/firmware -D SDKCONFIG="$PWD/build-packs/firmware/sdkconfig
 
 ## 测试边界
 
-- 试验用清单在 `build-packs/content/catalog.json`，重打时按现有组合顺序复用测试 ID，内容变化时递增修订号。保留此目录以便复测。正式制作端需要把 UUID 跟随源内容存储，避免在重排组合时按下标继承身份。
+- 试验用清单在 `build-packs/content/catalog.json`。第三阶段起，打包工具将稳定 UUID 保存在源素材目录的 `pack-ids.local.json`，内容变化时递增修订号。首次迁移时请使用未改动的原素材和旧清单。使用其他素材目录时，给 `tools/build_packs.py` 指定与渲染器相同来源的 `--cards /路径/cards.json`。
 - 测试固件用构建时的校验信息限定允许加载的文件，沿用原展示顺序以便与 Flash 逐页对照。随机选组、展示历史、Wi-Fi 传输及完整清单的原子切换留给后续阶段。
 - Pack v1 使用小端定长字段。前 1,024 字节包含魔数、格式版本、总长、UUID、修订号、经纬度、可选 UTF-8 地名及 28 项图片索引。每个时段依次存电影、Somewhere、六对专辑底图和曲目图。索引记录偏移、长度、CRC32、尺寸和曲目可视区域，后接原始 JPEG。

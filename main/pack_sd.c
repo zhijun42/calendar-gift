@@ -232,12 +232,34 @@ static bool read_page(FIL *file, const pack_seed_t *seed, unsigned index, bool a
     return true;
 }
 
-bool pack_sd_read(int64_t day, bool evening, unsigned image, pack_page_t *page)
+size_t pack_sd_count(void)
 {
-    if (!mounted || image >= images_per_period || (image >= 2 && image % 2)) {
+    return pack_count;
+}
+
+void pack_sd_catalog(pool_item_t *items)
+{
+    xSemaphoreTake(io_lock, portMAX_DELAY);
+    for (unsigned i = 0; i < pack_count; ++i) {
+        pack_header_t header;
+        memcpy(&header, seeds[i].header, sizeof(header));
+        memcpy(items[i].pack.id, header.id, sizeof(header.id));
+        items[i].pack.revision = header.revision;
+        char path[32];
+        snprintf(path, sizeof(path), "0:/LCD7P2/%s", seeds[i].file);
+        FILINFO info;
+        items[i].available = f_stat(path, &info) == FR_OK && info.fsize == header.bytes &&
+                             !(info.fattrib & AM_DIR);
+    }
+    xSemaphoreGive(io_lock);
+}
+
+bool pack_sd_read(unsigned number, bool evening, unsigned image, pack_page_t *page)
+{
+    if (!mounted || !number || number > pack_count || image >= images_per_period || (image >= 2 && image % 2)) {
         return false;
     }
-    const unsigned index = (day % pack_count + pack_count) % pack_count;
+    const unsigned index = number - 1;
     const pack_seed_t *seed = &seeds[index];
     char path[32];
     snprintf(path, sizeof(path), "0:/LCD7P2/%s", seed->file);

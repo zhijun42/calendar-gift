@@ -92,19 +92,31 @@ def make_pack(data, place, entries, identity, revision):
     return result
 
 
-def build(source, out):
+def build(source, out, cards):
     header = (source / "calendar_assets.h").read_text(encoding="utf-8")
     data = (source / "calendar_assets.bin").read_bytes()
+    days = json.loads(cards.read_text(encoding="utf-8"))
+    keys = [day.get("pack_key", day["morning"]["id"]) for day in days]
+    if not all(isinstance(key, str) and key.strip() for key in keys) or len(keys) != len(set(keys)):
+        raise ValueError("Pack source keys must be nonempty and unique")
+    # Keep UUIDs next to the source, including retired entries, so rebuilding or reordering cannot reset the pool.
+    registry_file = cards.with_name("pack-ids.local.json")
+    registry = json.loads(registry_file.read_text(encoding="utf-8")) if registry_file.exists() else {}
     out.mkdir(parents=True, exist_ok=True)
     manifest = out / "catalog.json"
     previous = json.loads(manifest.read_text()) if manifest.exists() else []
     catalog, seeds = [], []
-    for index, (place, entries) in enumerate(read_assets(header)):
-        old = previous[index] if index < len(previous) else None
+    for index, (key, (place, entries)) in enumerate(zip(keys, read_assets(header), strict=True)):
+        old = registry.get(key)
+        migrating = not registry_file.exists() and index < len(previous)
+        if migrating:
+            old = previous[index]
         identity = uuid.UUID(old["id"]) if old else uuid.uuid4()
         revision = old["revision"] if old else 1
         pack = make_pack(data, place, entries, identity, revision)
         if old and hashlib.sha256(pack).hexdigest() != old["sha256"]:
+            if migrating:
+                raise ValueError("Migrate the original unchanged Pack set before editing its sources")
             revision += 1
             pack = make_pack(data, place, entries, identity, revision)
         digest = hashlib.sha256(pack).hexdigest()
@@ -117,6 +129,7 @@ def build(source, out):
             with path.open("xb") as f:
                 f.write(pack)
         catalog.append(dict(id=str(identity), revision=revision, file=name, bytes=len(pack), sha256=digest))
+        registry[key] = dict(id=str(identity), revision=revision, sha256=digest)
         offsets = ",".join(str(entry[0]) for entry in entries)
         prefix = ",".join(map(str, pack[:HEADER_BYTES]))
         digest_bytes = ",".join(map(str, bytes.fromhex(digest)))
@@ -124,6 +137,9 @@ def build(source, out):
         print(f"{index + 1}: {name} {len(pack):,} bytes, 28 JPEGs, ID {identity}, revision {revision}")
     if not catalog or len({row["id"] for row in catalog}) != len(catalog):
         raise ValueError("Expected unique Pack IDs")
+    temporary = registry_file.with_suffix(".tmp")
+    temporary.write_text(json.dumps(registry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    temporary.replace(registry_file)
     manifest.write_text(json.dumps(catalog, indent=2) + "\n")
     (out / "pack_seeds.h").write_text("static const pack_seed_t seeds[] = {\n" + "\n".join(seeds) + "\n};\n")
 
@@ -131,5 +147,7 @@ def build(source, out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build-packs" / "content")
+    parser.add_argument("--cards", type=Path, default=ROOT / "somewhere.local" / "cards.json",
+                        help="The same cards.json used to generate the current calendar assets")
     args = parser.parse_args()
-    build(ROOT / "main", args.out)
+    build(ROOT / "main", args.out, args.cards)

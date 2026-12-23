@@ -8,6 +8,7 @@
 !/sdkconfig.defaults
 /preview.html
 /layouts.local.json
+pack-ids.local.json
 /frame-key.local.txt
 /shortcuts-build/
 /main/calendar_assets.bin
