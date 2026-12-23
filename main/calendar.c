@@ -6,6 +6,10 @@
 #include <time.h>
 
 #include "calendar_assets.h"
+#ifdef CALENDAR_PACK_TEST
+#include "pack_sd.h"
+#include "esp_crc.h"
+#endif
 #include "photo_server.h"
 #include "somewhere_map.h"
 #include "swipe.h"
@@ -106,7 +110,10 @@ typedef struct {
     card_key_t key;
     uint16_t *pixels;
     uint16_t *tracks;
-    const album_asset_t *album;
+    album_asset_t album;
+#ifdef CALENDAR_PACK_TEST
+    unsigned pack;
+#endif
     bool valid;
 } card_t;
 
@@ -309,16 +316,17 @@ static void map_artwork(void)
     artwork = start;
 }
 
-static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
+static bool decode_jpeg(const uint8_t *jpeg, image_asset_t image, uint16_t *pixels, size_t capacity)
 {
-    ESP_ERROR_CHECK(image.offset + image.bytes <= ARTWORK_BYTES ? ESP_OK : ESP_ERR_INVALID_SIZE);
-    ESP_ERROR_CHECK((size_t)image.width * image.height * 2 <= capacity ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    if ((size_t)image.width * image.height * 2 > capacity) {
+        return false;
+    }
     jpeg_dec_config_t fast = DEFAULT_JPEG_DEC_CONFIG();
     fast.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
     jpeg_dec_handle_t decoder;
     if (jpeg_dec_open(&fast, &decoder) == JPEG_ERR_OK) {
         jpeg_dec_io_t io = {
-            .inbuf = (uint8_t *)(artwork + image.offset), .inbuf_len = image.bytes, .outbuf = (uint8_t *)pixels,
+            .inbuf = (uint8_t *)jpeg, .inbuf_len = image.bytes, .outbuf = (uint8_t *)pixels,
         };
         jpeg_dec_header_info_t info;
         int bytes;
@@ -328,12 +336,12 @@ static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
                   jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
         jpeg_dec_close(decoder);
         if (ok) {
-            return;
+            return true;
         }
     }
     ESP_LOGW(tag, "Using fallback decoder for %ux%u", image.width, image.height);
     esp_jpeg_image_cfg_t config = {
-        .indata = (uint8_t *)(artwork + image.offset),
+        .indata = (uint8_t *)jpeg,
         .indata_size = image.bytes,
         .outbuf = (uint8_t *)pixels,
         .outbuf_size = capacity,
@@ -341,8 +349,14 @@ static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
         .out_scale = JPEG_IMAGE_SCALE_0,
     };
     esp_jpeg_image_output_t output;
-    ESP_ERROR_CHECK(esp_jpeg_decode(&config, &output));
-    ESP_ERROR_CHECK(output.width == image.width && output.height == image.height ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    return esp_jpeg_decode(&config, &output) == ESP_OK && output.width == image.width && output.height == image.height;
+}
+
+static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
+{
+    ESP_ERROR_CHECK(image.offset <= ARTWORK_BYTES && image.bytes <= ARTWORK_BYTES - image.offset ?
+                    ESP_OK : ESP_ERR_INVALID_SIZE);
+    ESP_ERROR_CHECK(decode_jpeg(artwork + image.offset, image, pixels, capacity) ? ESP_OK : ESP_FAIL);
 }
 
 static int64_t current_calendar_slot(void)
@@ -484,7 +498,7 @@ static void draw_controls(uint16_t *frame)
 
 static void draw_tracks(const card_t *card, uint16_t *frame, unsigned scroll)
 {
-    const album_asset_t *album = card->album;
+    const album_asset_t *album = &card->album;
     const unsigned width = album->tracks.width;
     for (unsigned y = 0; y < album->view_height; ++y) {
         uint16_t *target = frame + (album->y + y) * screen_width + album->x;
@@ -497,7 +511,7 @@ static void present_frame(void)
     uint16_t *frame = frame_buffers[next_frame];
     const uint16_t *wifi = wifi_ui_pixels();
     memcpy(frame, wifi ? wifi : current.pixels, frame_bytes);
-    if (!wifi && current.album && scroll_y) {
+    if (!wifi && current.album.view_height && scroll_y) {
         draw_tracks(&current, frame, scroll_y);
     }
     draw_controls(frame);
@@ -537,7 +551,7 @@ static esp_err_t pin_photo(uint8_t *jpeg, size_t size)
     if (result == ESP_OK) {
         menu_deadline = 0;
         photo_pinned = true;
-        current.album = NULL;
+        current.album = (album_asset_t){0};
         current.valid = false;
         present_frame();
         log_screen();
@@ -545,39 +559,90 @@ static esp_err_t pin_photo(uint8_t *jpeg, size_t size)
     return result;
 }
 
+#ifdef CALENDAR_PACK_TEST
+static bool use_packs;
+static bool packs_mounted;
+
+static bool decode_pack(card_t *card, somewhere_place_t *place, char *label)
+{
+    const card_key_t key = card->key;
+    unsigned image = key.page == PAGE_FILM ? 0 : key.page == PAGE_SOMEWHERE ? 1 : 2 + 2 * key.palette;
+    int64_t start = esp_timer_get_time();
+    pack_page_t page = {0};
+    if (!pack_sd_read(key.slot / 2 - lineup_start_day(), key.slot % 2, image, &page)) {
+        return false;
+    }
+    unsigned read_ms = (esp_timer_get_time() - start) / 1000;
+    bool ok = decode_jpeg(page.jpeg, page.plate, card->pixels, frame_bytes);
+    if (ok && key.page == PAGE_ALBUM) {
+        ok = decode_jpeg(page.jpeg + page.plate.bytes, page.album.tracks, card->tracks, tracks_capacity_bytes);
+    }
+    free(page.jpeg);
+    if (!ok) {
+        return false;
+    }
+    if (page.place.name) {
+        memcpy(label, page.label, sizeof(page.label));
+        *place = page.place;
+        place->name = label;
+    }
+    card->album = page.album;
+    card->pack = page.number;
+    ESP_LOGI(tag, "SD pack=%u page=%u evening=%u read_ms=%u decoded_ms=%u", card->pack, key.page,
+             (unsigned)(key.slot % 2), read_ms, (unsigned)((esp_timer_get_time() - start) / 1000));
+    return true;
+}
+#endif
+
 static void render_card(card_t *card)
 {
     const int64_t slot = card->key.slot;
     const lineup_entry_t pair = calendar_lineup[cycle_index(slot - lineup_start_day() * 2, calendar_lineup_count)];
-    card->album = NULL;
-    switch (card->key.page) {
-    case PAGE_ALBUM:
-        card->album = &calendar_albums[pair.album * calendar_palette_count + card->key.palette];
-        decode_image(card->album->plate, card->pixels, frame_bytes);
-        decode_image(card->album->tracks, card->tracks, tracks_capacity_bytes);
-        draw_tracks(card, card->pixels, 0);
-        break;
-    case PAGE_FILM:
-        decode_image(calendar_films[pair.film], card->pixels, frame_bytes);
-        draw_calendar_date(card->pixels, slot / 2);
-        break;
-    case PAGE_SOMEWHERE: {
+    card->album = (album_asset_t){0};
+    somewhere_place_t place = {0};
+    bool from_sd = false;
+#ifdef CALENDAR_PACK_TEST
+    char label[64];
+    card->pack = 0;
+    from_sd = use_packs && decode_pack(card, &place, label);
+    if (use_packs && !from_sd) {
+        ESP_LOGW(tag, "Pack unavailable, falling back to Flash");
+    }
+#endif
+    if (!from_sd) {
+        switch (card->key.page) {
+        case PAGE_ALBUM:
+            card->album = calendar_albums[pair.album * calendar_palette_count + card->key.palette];
+            decode_image(card->album.plate, card->pixels, frame_bytes);
+            decode_image(card->album.tracks, card->tracks, tracks_capacity_bytes);
+            break;
+        case PAGE_FILM:
+            decode_image(calendar_films[pair.film], card->pixels, frame_bytes);
+            break;
+        case PAGE_SOMEWHERE: {
 #if SOMEWHERE_DAY_COUNT
-        const unsigned index = somewhere_index(slot);
-        const somewhere_day_t *day = &somewhere_days[index];
-        decode_image(slot % 2 ? day->evening : day->morning, card->pixels, frame_bytes);
+            const somewhere_day_t *day = &somewhere_days[somewhere_index(slot)];
+            decode_image(slot % 2 ? day->evening : day->morning, card->pixels, frame_bytes);
+            if (day->place) {
+                place = *day->place;
+            }
+#endif
+            break;
+        }
+        }
+    }
+    if (card->key.page == PAGE_ALBUM) {
+        draw_tracks(card, card->pixels, 0);
+    } else {
         draw_calendar_date(card->pixels, slot / 2);
-        if (day->place) {
+        if (card->key.page == PAGE_SOMEWHERE && place.name) {
             const int inset = SOMEWHERE_MAP_SIDE + SOMEWHERE_MAP_MARGIN;
-            const esp_err_t result = somewhere_map_draw_qr(*day->place, card->pixels, screen_width, screen_height,
+            const esp_err_t result = somewhere_map_draw_qr(place, card->pixels, screen_width, screen_height,
                                                           screen_width - inset, screen_height - inset, SOMEWHERE_MAP_SIDE);
             if (result != ESP_OK) {
-                ESP_LOGW(tag, "Somewhere QR unavailable for pair %u: %s", index, esp_err_to_name(result));
+                ESP_LOGW(tag, "Somewhere QR unavailable: %s", esp_err_to_name(result));
             }
         }
-#endif
-        break;
-    }
     }
 }
 
@@ -738,7 +803,7 @@ static void switch_display(bool photo)
             open_calendar_card();
             return;
         }
-        current.album = NULL;
+        current.album = (album_asset_t){0};
         current.valid = false;
         present_frame();
         log_screen();
@@ -786,10 +851,10 @@ static void cycle_palette(void)
 
 static void scroll_tracks(int target)
 {
-    if (!current.album) {
+    if (!current.album.view_height) {
         return;
     }
-    const int max_scroll = current.album->tracks.height - current.album->view_height;
+    const int max_scroll = current.album.tracks.height - current.album.view_height;
     const int clamped = target < 0 ? 0 : target > max_scroll ? max_scroll : target;
     if (clamped != scroll_y) {
         scroll_y = clamped;
@@ -870,8 +935,8 @@ static void handle_touch(bool down, int x, int y, int64_t now)
                 .scroll_start_y = scroll_y,
                 .down = true,
                 .started_us = now,
-                .along_tracks = !menu_deadline && current.album && x >= current.album->x - 10 &&
-                               y >= current.album->y && y < current.album->y + current.album->view_height,
+                .along_tracks = !menu_deadline && current.album.view_height && x >= current.album.x - 10 &&
+                               y >= current.album.y && y < current.album.y + current.album.view_height,
             };
             if (swipe.settling) {
                 swipe_begin(&swipe, now);
@@ -960,8 +1025,70 @@ static void benchmark_drag(int step)
     handle_touch(false, 0, 0, esp_timer_get_time());
 }
 
+#ifdef CALENDAR_PACK_TEST
+static void pack_test_command(const char *command)
+{
+    if (photo_pinned || menu_deadline || wifi_ui_active() || gesture.down || swipe.settling) {
+        ESP_LOGW(tag, "Pack test requires an idle calendar");
+        return;
+    }
+    if (!strcmp(command, "packinstall") || !strcmp(command, "packcheck")) {
+        release_neighbors();
+        const bool ok = pack_sd_install(artwork, ARTWORK_BYTES, !strcmp(command, "packinstall"));
+        use_packs = ok;
+        open_calendar_card();
+        ESP_LOGI(tag, "%s result=%s", command, ok ? "OK" : "FAIL");
+    } else if (!strcmp(command, "packflash") || !strcmp(command, "packsd")) {
+        release_neighbors();
+        use_packs = packs_mounted && !strcmp(command, "packsd");
+        open_calendar_card();
+    } else if (!strcmp(command, "packscroll") && current.album.view_height) {
+        const int x = current.album.x + 40;
+        const int y = current.album.y + (scroll_y ? 15 : 110);
+        const int dy = scroll_y ? 5 : -5;
+        handle_touch(true, x, y, esp_timer_get_time());
+        for (int i = 1; i <= 16; ++i) {
+            handle_touch(true, x, y + dy * i, esp_timer_get_time());
+        }
+        handle_touch(false, 0, 0, esp_timer_get_time());
+        log_screen();
+    } else if (!strcmp(command, "packtap")) {
+        int x = calendar_page == PAGE_ALBUM ? 750 : 300;
+        int y = calendar_page == PAGE_ALBUM ? 440 : 200;
+        handle_touch(true, x, y, esp_timer_get_time());
+        handle_touch(false, 0, 0, esp_timer_get_time());
+    } else if (!strcmp(command, "packinfo") || !strcmp(command, "packframe")) {
+        const uint8_t *data = (const uint8_t *)center_pixels;
+        uint32_t crc = esp_crc32_le(0, data, frame_bytes);
+        ESP_LOGI(tag, "packinfo source=%s pack=%u page=%u slot=%lld scroll=%d crc=%08" PRIx32,
+                 current.pack ? "sd" : "flash", current.pack, current.key.page,
+                 (long long)current.key.slot, scroll_y, crc);
+        if (!strcmp(command, "packframe") && current.pack && !preparing) {
+            // Only expose an SD test frame on the wired console, never a pinned photo or the Wi-Fi UI.
+            printf("RGB565 %u %08" PRIx32 "\n", frame_bytes, crc);
+            fflush(stdout);
+            uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(500));
+            uart_set_baudrate(UART_NUM_0, 921600);
+            vTaskDelay(pdMS_TO_TICKS(250));
+            for (int offset = 0; offset < frame_bytes; offset += 3200) {
+                uart_write_bytes(UART_NUM_0, data + offset, 3200);
+                vTaskDelay(1);
+            }
+            uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(500));
+            uart_set_baudrate(UART_NUM_0, 115200);
+        }
+    }
+}
+#endif
+
 static void handle_serial_command(char *command)
 {
+#ifdef CALENDAR_PACK_TEST
+    if (!strncmp(command, "pack", 4)) {
+        pack_test_command(command);
+        return;
+    }
+#endif
     if (strcmp(command, "status") == 0) {
         log_screen();
         ESP_LOGI(tag, "scans=%u updates=%u late=%u adjacent=%d/%d free_psram=%u",
@@ -1059,6 +1186,18 @@ void app_main(void)
     initialize_calendar();
     map_artwork();
     initialize_display();
+    uint8_t lines = expander_lcd_power | expander_lcd_reset | expander_touch_reset;
+#ifdef CALENDAR_PACK_TEST
+    if (i2c_master_transmit(expander_output, &lines, 1, 50) == ESP_OK) {
+        packs_mounted = pack_sd_mount() == ESP_OK;
+        use_packs = packs_mounted;
+    }
+    if (!packs_mounted) {
+        lines |= expander_sd_idle;
+    }
+#else
+    lines |= expander_sd_idle;
+#endif
     photo_pinned = have_settings && photo_is_pinned(settings) && photo_restore(settings, current.pixels);
     if (photo_pinned) {
         present_frame();
@@ -1066,8 +1205,7 @@ void app_main(void)
     } else {
         open_calendar_card();
     }
-    const uint8_t lines = expander_sd_idle | expander_lcd_power | expander_lcd_reset |
-                          expander_touch_reset | expander_lcd_backlight;
+    lines |= expander_lcd_backlight;
     ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &lines, 1, 50));
     ESP_LOGI(tag, "LCD7 calendar ready, %ux%u", screen_width, screen_height);
     if (have_settings) {
