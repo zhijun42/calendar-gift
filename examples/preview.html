@@ -1,6 +1,7 @@
 <section id="desk-calendar-samples" lang="zh-CN" aria-label="桌面日历样卡">
   <div class="desk-switches">
     <div class="desk-modes" role="group" aria-label="卡片类型">
+      <button type="button" class="desk-cycle" aria-label="切换专辑背景">暖白</button>
       <button type="button" data-mode="films" aria-pressed="false">电影</button>
       <button type="button" data-mode="albums" aria-pressed="true">专辑</button>
     </div>
@@ -37,25 +38,21 @@
       </div>
       <div class="desk-album">
         <div class="desk-album-cols">
-          <div class="desk-album-feature">
+          <div class="desk-cover-art">
+            <img class="desk-cover" width="448" height="448" alt="">
             <header class="desk-album-caption">
               <p class="desk-album-artist"></p>
               <h2 class="desk-album-title" lang="en"></h2>
             </header>
-            <div class="desk-album-images">
-              <img class="desk-cover" width="430" height="430" alt="">
-              <div class="desk-photo-grid" role="group" aria-label="艺人照片">
-                <img width="250" height="250" alt="">
-                <img width="250" height="250" alt="">
-                <img width="250" height="250" alt="">
-                <img width="250" height="250" alt="">
-              </div>
-            </div>
-            <p class="desk-album-meta desk-meta"></p>
+            <p class="desk-album-meta"></p>
           </div>
-          <div class="desk-album-tracks">
-            <ol class="desk-tracks" aria-label="专辑曲目" lang="en"></ol>
+          <div class="desk-photo-grid" role="group" aria-label="艺人照片">
+            <img width="250" height="250" alt="">
+            <img width="250" height="250" alt="">
+            <img width="250" height="250" alt="">
+            <img width="250" height="250" alt="">
           </div>
+          <ol class="desk-tracks" aria-label="专辑曲目" lang="en"></ol>
         </div>
       </div>
     </article>
@@ -148,6 +145,8 @@
     width: min(100%, 826px); margin-inline: auto;
   }
   #desk-calendar-samples .desk-switches { padding: 0 8px 10px; }
+  #desk-calendar-samples .desk-switches .desk-cycle { display: none; }
+  #desk-calendar-samples .desk-days { margin-left: auto; }
   #desk-calendar-samples .desk-modes, #desk-calendar-samples .desk-days { display: flex; gap: 3px; }
   #desk-calendar-samples button {
     min-height: 36px; min-width: 36px; padding: 3px 8px; border: 1px solid transparent;
@@ -166,7 +165,11 @@
     border: 1px solid var(--record-rule); background: var(--record-detail, none), var(--record-bg);
   }
   #desk-calendar-samples [data-palette="speckles"] .desk-swatch { background-size: 5px 5px, auto; }
-  #desk-calendar-samples .desk-screen { position: relative; width: min(100%, 800px); aspect-ratio: 5 / 3; margin-inline: auto; container-type: inline-size; }
+  #desk-calendar-samples .desk-screen {
+    --track-height: 3.25cqw;
+    position: relative; width: min(100%, 800px); aspect-ratio: 5 / 3; margin-inline: auto;
+    container-type: inline-size; user-select: none; touch-action: pan-y pinch-zoom;
+  }
   #desk-calendar-samples .desk-film, #desk-calendar-samples .desk-album {
     position: absolute; inset: 0; border-radius: 12px; overflow: hidden;
     padding: 4.1cqw; box-shadow: 0 3px 14px color-mix(in srgb, var(--desk-ink) 14%, transparent);
@@ -192,31 +195,60 @@
   #desk-calendar-samples .desk-date-caption { white-space: pre-line; color: var(--desk-mut); font-size: 1.98cqw; line-height: 1.5; }
   #desk-calendar-samples .desk-note-type { color: var(--desk-spine); margin-bottom: 1.15cqw; }
   #desk-calendar-samples .desk-film-prose { font-size: 2.65cqw; font-weight: 450; line-height: 1.58; text-wrap: pretty; }
-  #desk-calendar-samples .desk-album { padding: 3.25cqw; background: var(--record-bg); color: var(--record-ink); border: 1px solid var(--record-rule); }
+  #desk-calendar-samples .desk-album { padding: 2cqw; background: var(--record-bg); color: var(--record-ink); }
   #desk-calendar-samples .desk-album::before {
     content: ""; position: absolute; inset: 0; pointer-events: none;
     background: var(--record-detail, none);
     mask-image: linear-gradient(90deg, #000 0% 48%, transparent 66%);
   }
-  #desk-calendar-samples .desk-album-cols { position: relative; grid-template-columns: minmax(0, 1.47fr) minmax(0, 1fr); align-content: center; gap: 2.65cqw; }
-  #desk-calendar-samples .desk-album-feature { min-width: 0; display: flex; flex-direction: column; gap: 1.95cqw; }
-  #desk-calendar-samples .desk-album-images { display: grid; grid-template-columns: 1fr 1fr; gap: 1.15cqw; align-items: start; }
-  #desk-calendar-samples .desk-cover { aspect-ratio: 1; object-fit: contain; border-radius: 5px; }
-  #desk-calendar-samples .desk-photo-grid { aspect-ratio: 1; width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: .65cqw; }
-  #desk-calendar-samples .desk-photo-grid img { aspect-ratio: 1; width: 100%; height: 100%; object-fit: cover; border-radius: 3px; }
-  #desk-calendar-samples .desk-album-title { color: var(--record-ink); font-size: 4.3cqw; line-height: 1.08; letter-spacing: -.045em; overflow-wrap: anywhere; }
-  #desk-calendar-samples .desk-album .desk-meta { color: var(--record-mut); }
-  #desk-calendar-samples .desk-album-artist { margin-bottom: .55cqw; color: var(--record-mut); font-size: 2.1cqw; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
-  #desk-calendar-samples .desk-album-tracks { position: relative; min-width: 0; border-left: 1px solid var(--record-rule); }
+  #desk-calendar-samples .desk-album-cols {
+    position: relative; grid-template-columns: 56cqw minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) calc(5 * var(--track-height)) 5.25cqw; gap: 1.5cqw 2cqw;
+  }
+  #desk-calendar-samples .desk-cover-art {
+    grid-row: 1 / -1; position: relative; overflow: hidden; border-radius: .75cqw;
+    color: white; text-shadow: 0 1px 3px rgb(0 0 0 / .7), 0 0 12px rgb(0 0 0 / .3);
+  }
+  #desk-calendar-samples .desk-cover { aspect-ratio: 1; object-fit: contain; }
+  #desk-calendar-samples .desk-album-caption {
+    position: absolute; top: 0; right: 0; max-width: 78%; padding: 2.25cqw 2.5cqw 0 0;
+    isolation: isolate; text-align: right; overflow-wrap: anywhere; text-wrap: balance;
+  }
+  #desk-calendar-samples .desk-album-meta {
+    position: absolute; bottom: 0; left: 0; max-width: 100%; padding: 0 2.5cqw 2.25cqw;
+    isolation: isolate; font-size: 2cqw; line-height: 1.25; font-weight: 550;
+  }
+  #desk-calendar-samples .desk-album-caption::before, #desk-calendar-samples .desk-album-meta::before {
+    content: ""; position: absolute; z-index: -1; inset: 0 0 -8cqw -14cqw;
+    background: radial-gradient(ellipse 100% 100% at top right, rgb(0 0 0 / .67), rgb(0 0 0 / .46) 58%, transparent);
+  }
+  #desk-calendar-samples .desk-album-meta::before { inset: -6cqw -10cqw 0 0; transform: rotate(180deg); }
+  #desk-calendar-samples .desk-album-artist { margin-bottom: .55cqw; font-size: 2.1cqw; font-weight: 550; line-height: 1.2; letter-spacing: .012em; }
+  #desk-calendar-samples .desk-album-title { font-size: 3.4cqw; font-weight: 650; line-height: 1.12; letter-spacing: -.025em; }
+  #desk-calendar-samples .desk-photo-grid {
+    display: grid; gap: 1cqw;
+    grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr));
+  }
+  #desk-calendar-samples .desk-photo-grid img {
+    height: 100%; object-fit: cover; object-position: center top; border-radius: .5cqw;
+  }
+  #desk-calendar-samples .desk-album .desk-modes {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1cqw;
+  }
+  #desk-calendar-samples .desk-album .desk-modes button {
+    padding: 0; min-width: 0; min-height: 0; font-size: 1.9cqw; font-weight: 600;
+    border-radius: .625cqw; border-color: color-mix(in srgb, currentColor 22%, transparent);
+  }
+  #desk-calendar-samples .desk-album .desk-modes button[aria-pressed="true"] { background: color-mix(in srgb, currentColor 10%, transparent); }
   #desk-calendar-samples .desk-tracks {
-    position: absolute; inset: 0 0 0 2.1cqw; padding: 0; list-style: none;
+    padding: 0; list-style: none; min-height: 0;
     overflow-y: auto; overflow-x: hidden; overscroll-behavior-y: contain;
     scrollbar-width: thin; scrollbar-color: var(--record-rule) transparent;
   }
   #desk-calendar-samples .desk-tracks li {
     display: grid; grid-template-columns: 2.65cqw minmax(0, 1fr) auto; gap: .62cqw; align-items: baseline;
     font-size: 1.92cqw; line-height: 1.22; border-bottom: 1px solid color-mix(in srgb, var(--record-rule) 62%, transparent);
-    padding: .45cqw .22cqw .45cqw 0; min-height: 3.47cqw;
+    padding: .35cqw .22cqw .35cqw 0; min-height: var(--track-height);
   }
   #desk-calendar-samples .desk-track-no, #desk-calendar-samples .desk-track-mark { color: var(--record-mut); font-size: .83em; }
   #desk-calendar-samples .desk-track-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -228,7 +260,8 @@
     #desk-calendar-samples button { min-height: 44px; min-width: 44px; }
   }
   @container (max-width: 510px) {
-    #desk-calendar-samples .desk-film, #desk-calendar-samples .desk-album { padding: 3.35cqw; border-radius: 7px; }
+    #desk-calendar-samples .desk-film { padding: 3.35cqw; border-radius: 7px; }
+    #desk-calendar-samples .desk-album { border-radius: 7px; }
     #desk-calendar-samples .desk-film-prose { font-size: max(8.5px, 2.65cqw); }
     #desk-calendar-samples .desk-tracks li { font-size: max(7.8px, 1.92cqw); padding-block: .19cqw; }
   }
@@ -250,6 +283,8 @@
   const noteSource = find('.desk-note-source');
   const photoSources = find('.desk-photo-sources');
   const photoLinks = find('.desk-photo-links');
+  const modes = find('.desk-modes');
+  const cycle = find('.desk-cycle');
   const modeButtons = root.querySelectorAll('[data-mode]');
   const dayButtons = root.querySelectorAll('[data-day]');
   const paletteButtons = palettes.querySelectorAll('[data-palette]');
@@ -287,6 +322,8 @@
     films.hidden = !movieMode;
     albums.hidden = movieMode;
     palettes.hidden = movieMode;
+    if (movieMode && albums.contains(modes)) find('.desk-switches').prepend(modes);
+    if (!movieMode && !albums.contains(modes)) find('.desk-album-cols').append(modes);
 
     if (movieMode) {
       still.src = entry.image;
@@ -299,7 +336,8 @@
       find('.desk-film-prose').textContent = entry.copy;
     } else {
       cover.src = entry.image;
-      cover.alt = `${entry.title} 专辑封面`;
+      cover.alt = `${entry.artist}《${entry.title}》专辑封面`;
+      find('.desk-album-caption').hidden = entry.coverHasCredits === true;
       portraits.forEach((portrait, index) => {
         portrait.src = entry.photos[index].image;
         portrait.alt = `${entry.artist} · ${entry.photos[index].label}`;
@@ -331,6 +369,7 @@
   }
 
   modeButtons.forEach((button) => button.addEventListener('click', () => {
+    if (button.dataset.mode === mode) return;
     mode = button.dataset.mode;
     render();
   }));
@@ -340,8 +379,44 @@
   }));
   paletteButtons.forEach((button) => button.addEventListener('click', () => {
     screen.dataset.palette = button.dataset.palette;
+    cycle.textContent = button.textContent.trim();
     paletteButtons.forEach((option) => option.setAttribute('aria-pressed', String(option === button)));
   }));
+  cycle.addEventListener('click', () => {
+    const current = [...paletteButtons].findIndex(button => button.dataset.palette === screen.dataset.palette);
+    paletteButtons[(current + 1) % paletteButtons.length].click();
+  });
+
+  let start;
+  let dragged = false;
+  screen.addEventListener('dragstart', event => event.preventDefault());
+  screen.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    dragged = false;
+    start = event;
+    event.target.setPointerCapture(event.pointerId);
+  });
+  screen.addEventListener('pointercancel', () => { start = null; });
+  screen.addEventListener('pointerup', event => {
+    if (event.pointerId !== start?.pointerId) return;
+    const dx = event.clientX - start.clientX;
+    const dy = event.clientY - start.clientY;
+    start = null;
+    const scale = screen.clientWidth / 800;
+    dragged = Math.max(Math.abs(dx), Math.abs(dy)) >= 15 * scale;
+    if (Math.abs(dx) > 85 * scale && Math.abs(dx) > Math.abs(dy)) {
+      day = (day + (dx < 0 ? 1 : -1) + dayButtons.length) % dayButtons.length;
+      render();
+    }
+  });
+  screen.addEventListener('click', event => {
+    if (dragged && event.detail) {
+      event.stopPropagation();
+    } else if (films.contains(event.target) || event.target.closest('.desk-cover-art')) {
+      mode = mode === 'albums' ? 'films' : 'albums';
+      render();
+    }
+  }, true);
   render();
 })();
 </script>

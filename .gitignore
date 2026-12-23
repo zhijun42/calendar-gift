@@ -7,6 +7,7 @@
 /sdkconfig.*
 !/sdkconfig.defaults
 /preview.html
+/layouts.local.json
 /main/calendar_assets.bin
 /main/calendar_assets.h
 __pycache__/

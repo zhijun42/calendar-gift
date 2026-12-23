@@ -1,10 +1,12 @@
 # 桌面日历 Calendar Gift
 
-给微雪 ESP32-S3-Touch-LCD-7 制作的 800×480 横屏桌面日历。电影页显示剧照和幕后趣闻。专辑页显示封面、艺人照片四宫格、风格、年份和可上下滑动的曲目。底部可以切换日期和六种专辑背景。
+给微雪 ESP32-S3-Touch-LCD-7 制作的 800×480 横屏桌面日历。早晚各展示一部电影和一张专辑。电影页以满幅剧照为底，显示日期、片名、年份、类型和幕后趣闻。专辑页左侧是 448×448 的封面，右上角的四张艺人照按 2×2 排列，每张 148×122。照片下方一次显示五首曲目，可上下滑动查看其余曲目。
+
+左滑看下一组，右滑看上一组，每次切换一个早晚时段。轻点电影画面进入专辑，轻点封面返回电影。专辑页右下角依次是背景、电影和专辑按钮，点背景名称可轮换六种背景。
 
 ## 构建
 
-需要 ESP-IDF 5.5、Python 3 和 Chromium。在 macOS 上，素材脚本可直接使用安装在「应用程序」里的 Google Chrome，以及系统的 Georgia 和宋体字体。
+需要 ESP-IDF 5.5、Python 3.10 或以上，以及 Chromium。在 macOS 上，素材脚本可直接使用安装在「应用程序」里的 Google Chrome，以及系统的 Avenir Next 字体。
 
 ```sh
 python3 -m venv .venv
@@ -18,9 +20,15 @@ python3 -m venv .venv
 idf.py build
 ```
 
-没有安装 Chrome 时，可在安装 Python 依赖后运行 `.venv/bin/python -m playwright install chromium`。也可以使用 `CALENDAR_CHROMIUM`、`CALENDAR_DIGIT_FONT` 和 `CALENDAR_CJK_FONT` 指定浏览器、数字字体和中文字体的路径。
+没有安装 Chrome 时，可在安装 Python 依赖后运行 `.venv/bin/python -m playwright install chromium`。也可以使用 `CALENDAR_CHROMIUM` 和 `CALENDAR_DIGIT_FONT` 指定浏览器和日期字体的路径。
 
 仓库示例包含五组虚构电影和专辑，供检查排版与交互。可以从 `examples/preview.html` 复制一份到项目根目录的 `preview.html`，替换嵌入的内容数据和图片，再运行 `.venv/bin/python tools/build_assets.py --preview preview.html`。每次重新生成素材后，运行 `idf.py build` 将它们编入固件。
+
+新增电影、配置裁切和落字、安排早晚配对，请看[电影卡制作流程](docs/movie-card-workflow.md)。
+
+## 专辑封面文字
+
+封面左下角固定显示风格和年份，右上角默认显示艺人名和专辑名。如果原图已清楚印有艺人名和专辑名（如 Taylor Swift 的《reputation》），在 `preview.html` 的 `albums` 数组中给该条目添加 `"coverHasCredits": true`，即可隐藏右上角的文字和渐变。更换为无字封面时，移除该字段即可。
 
 ## 烧录
 
@@ -34,4 +42,4 @@ idf.py -p /dev/cu.usbmodemXXXX flash
 
 ## 时间
 
-首次启动从素材生成时的本地日期和时间开始计时。持续供电时按当地日期切换内容，完全断电后从最近保存的时间继续。可以通过 UART1 串口发送 `time <Unix 时间戳>` 校时，一行一条命令，串口速率为 115200。
+首次启动从素材生成时的本地日期和时间开始计时。持续供电时，在当地时间 06:00 和 18:00 切换内容，凌晨 06:00 前归入前一晚。完全断电后从最近保存的时间继续。可以通过 UART1 串口发送 `time <Unix 时间戳>` 校时，一行一条命令，串口速率为 115200。

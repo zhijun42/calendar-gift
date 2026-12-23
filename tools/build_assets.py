@@ -1,8 +1,10 @@
 import argparse
 from datetime import datetime
 from io import BytesIO
+import json
 from pathlib import Path
 import os
+import random
 
 from PIL import Image, ImageDraw, ImageFont
 from playwright.sync_api import sync_playwright
@@ -12,15 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 MAIN = ROOT / "main"
 MAC_CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 MAC_FONTS = Path("/System/Library/Fonts/Supplemental")
+MAC_AVENIR = MAC_FONTS.parent / "Avenir Next.ttc"
 SCREEN = (800, 480)
-PALETTES = {
-    "ivory": "暖白",
-    "blue": "灰蓝",
-    "ink": "墨灰",
-    "speckles": "细斑点",
-    "clouds": "薄云",
-    "sea": "远海",
-}
+PALETTES = ("ivory", "blue", "ink", "speckles", "clouds", "sea")
 
 FIRMWARE_STYLE = """
 #desk-calendar-samples {width:800px}
@@ -30,28 +26,42 @@ FIRMWARE_STYLE = """
   border:0; border-radius:0; box-shadow:none;
 }
 #desk-calendar-samples .desk-album::before {
-  mask-image:linear-gradient(90deg,#000 0% 45%,transparent 57%);
+  mask-image:linear-gradient(90deg,#000 0% 56%,transparent 60%);
 }
-#desk-calendar-samples .desk-film-note {gap:24px}
-#desk-calendar-samples .desk-date-row {height:78px}
-#desk-calendar-samples .desk-film-date {padding-bottom:15px}
-#desk-calendar-samples .desk-film-prose {line-height:1.48}
 #desk-calendar-samples .desk-tracks {scrollbar-width:none}
-#desk-calendar-samples .lcd-controls {
-  position:absolute;left:0;right:0;top:428px;height:52px;
-  color:var(--record-ink);font-size:15px;font-weight:600;
-}
-#desk-calendar-samples .lcd-controls span {
-  position:absolute; top:4px; height:40px; width:88px; display:grid; place-items:center;
-  border:1px solid currentColor; border-color:color-mix(in srgb,currentColor 22%,transparent);
-  border-radius:5px;
-}
-#desk-calendar-samples .lcd-controls span.selected {
-  background:color-mix(in srgb,currentColor 10%,transparent);
-}
 """
 
-CONTROL_LABELS = [(26, "电影"), (120, "专辑"), (486, "背景"), (581, "‹ 上一天"), (676, "下一天 ›")]
+FILM_PLACEMENTS = ("left", "split", "right")
+
+
+def read_lineup(settings, films, albums):
+    if "lineup" not in settings:
+        return list(zip(range(len(films)), range(len(albums)), strict=True))
+    film_indices = {film["title"]: index for index, film in enumerate(films)}
+    album_indices = {album["title"]: index for index, album in enumerate(albums)}
+    lineup = [(film_indices[slot["film"]], album_indices[slot["album"]]) for slot in settings["lineup"]]
+    if len(lineup) < 2:
+        raise ValueError("The lineup needs at least two film and album pairs.")
+    return lineup
+
+
+def film_presentation(film, index, settings):
+    title = film["title"]
+    choices = settings.get(title, {})
+    genre = str(choices.get("genre") or film["genre"].split("/")[0].strip())
+    if not genre.endswith(("片", "动画")):
+        genre += "片"
+    placements = choices.get("positions", [FILM_PLACEMENTS[index % len(FILM_PLACEMENTS)]])
+    if not placements or any(item not in FILM_PLACEMENTS for item in placements):
+        raise ValueError(f"Invalid text placements for {title}: {placements}")
+    return {
+        "title": f"《{title.strip('《》')}》",
+        "detail": f"{film['year']} · {genre}",
+        "note": film["copy"],
+        "image": film["image"],
+        "placement": random.Random(title).choice(placements),
+        "crop": choices.get("crop", film.get("position", "center")),
+    }
 
 
 def jpeg_bytes(png, dimensions):
@@ -75,25 +85,21 @@ class AssetPack:
         return self.add(jpeg_bytes(png, (width, height)), width, height)
 
 
-def add_controls(page, movie, palette):
-    page.evaluate(
-        """({controls,movie,palette}) => {
-          const screen = document.querySelector('.desk-screen');
-          screen.querySelector('.lcd-controls')?.remove();
-          const bar = document.createElement('div');
-          bar.className = 'lcd-controls';
-          if (movie) bar.style.color = '#302822';
-          controls.forEach(([left,label], index) => {
-            if (index === 2 && movie) return;
-            const option = document.createElement('span');
-            option.style.left = left+'px';
-            option.textContent = index === 2 ? palette : label;
-            if (index === (movie ? 0 : 1)) option.className = 'selected';
-            bar.append(option);
-          });
-          screen.append(bar);
-        }""",
-        {"controls": CONTROL_LABELS, "movie": movie, "palette": palette},
+def album_touch_regions(page):
+    return page.locator(".desk-screen").evaluate(
+        """screen => {
+          const origin = screen.getBoundingClientRect();
+          function bounds(selector) {
+            const box = screen.querySelector(selector).getBoundingClientRect();
+            return [box.left - origin.left, box.top - origin.top,
+                    box.right - origin.left, box.bottom - origin.top].map(Math.round);
+          }
+          return {
+            album_cover: bounds('.desk-cover-art'),
+            palette_button: bounds('.desk-cycle'),
+            film_button: bounds('[data-mode="films"]')
+          };
+        }"""
     )
 
 
@@ -107,30 +113,44 @@ def await_images(page):
     )
 
 
-def render_film(page, assets, day):
+def render_film(page, assets, day, presentation):
     page.locator('[data-day="%d"]' % day).click()
-    add_controls(page, True, "")
+    page.evaluate(
+        """presentation => {
+          const page = document.querySelector('.desk-film');
+          const card = document.querySelector('#lcd-film-card').content.firstElementChild.cloneNode(true);
+          card.dataset.placement = presentation.placement;
+          card.style.setProperty('--lcd-film-crop', presentation.crop);
+          card.querySelector('img').src = presentation.image;
+          card.querySelector('h2').textContent = presentation.title;
+          card.querySelector('.lcd-film-title p').textContent = presentation.detail;
+          card.querySelector('.lcd-film-note').textContent = presentation.note;
+          page.querySelector('.lcd-film-card')?.remove();
+          page.append(card);
+        }""",
+        presentation,
+    )
     await_images(page)
-    origin = page.evaluate(
-        """() => {
-          const screen = document.querySelector('.desk-screen').getBoundingClientRect();
-          const film = document.querySelector('.desk-film');
-          const row = film.querySelector('.desk-date-row');
-          const bounds = row.getBoundingClientRect();
-          row.style.visibility = 'hidden';
-          return [Math.round(bounds.x-screen.x), Math.round(bounds.y-screen.y)];
+    bounds = page.locator(".lcd-film-card").evaluate(
+        """card => {
+          const picture = card.getBoundingClientRect();
+          return [...card.querySelectorAll('.lcd-film-title,.lcd-film-note')].map(node => {
+            const box = node.getBoundingClientRect();
+            return { left:box.left-picture.left, top:box.top-picture.top, right:box.right-picture.left,
+              bottom:box.bottom-picture.top };
+          });
         }"""
     )
+    title, note = bounds
+    assert title["bottom"] <= note["top"] and note["bottom"] < (SCREEN[1] - 15), bounds
     page.evaluate("window.scrollTo(0,0)")
     blob = page.locator(".desk-screen").screenshot()
-    page.locator(".desk-date-row").evaluate("row => row.style.visibility = ''")
-    return f"{{{assets.add_jpeg(blob, *SCREEN)}, {origin[0]}, {origin[1]}}}"
+    return assets.add_jpeg(blob, *SCREEN)
 
 
 def render_album(page, assets, day, palette):
     page.locator('[data-day="%d"]' % day).click()
     page.locator(f'button[data-palette="{palette}"]').click()
-    add_controls(page, False, PALETTES[palette])
     await_images(page)
     metrics = page.evaluate(
         """() => {
@@ -138,6 +158,7 @@ def render_album(page, assets, day, palette):
           const bounds = screen.getBoundingClientRect();
           const list = screen.querySelector('.desk-tracks');
           const loc = list.getBoundingClientRect();
+          const rowHeight = list.querySelector('li').getBoundingClientRect().height;
           const x = Math.ceil(loc.left - bounds.left);
           const y = Math.ceil(loc.top - bounds.top);
           const width = Math.floor(loc.right - bounds.left) - x;
@@ -149,11 +170,13 @@ def render_album(page, assets, day, palette):
             background:'var(--record-bg)', color:'var(--record-ink)' });
           screen.append(clone);
           list.style.visibility = 'hidden';
-          return { x,y,width,height, stripHeight:Math.ceil(clone.getBoundingClientRect().height) };
+          const controls = screen.querySelector('.desk-modes').getBoundingClientRect();
+          return { x,y,width,height,rowHeight, controlsTop:controls.top - bounds.top,
+            stripHeight:Math.ceil(clone.getBoundingClientRect().height) };
         }"""
     )
-    assert metrics["width"] > 200 and metrics["height"] > 250, metrics
-    assert metrics["y"] + metrics["height"] <= 428, metrics
+    assert metrics["width"] > 200 and metrics["height"] >= 5 * metrics["rowHeight"] > 0, metrics
+    assert metrics["y"] + metrics["height"] <= metrics["controlsTop"], metrics
     page.evaluate("window.scrollTo(0,0)")
     cover = assets.add_jpeg(page.locator(".desk-screen").screenshot(), *SCREEN)
     strip_bytes = page.locator("#firmware-track-strip").screenshot()
@@ -168,15 +191,14 @@ def render_album(page, assets, day, palette):
     return f"{{{cover}, {strip}, {metrics['x']}, {metrics['y']}, {metrics['height']}}}"
 
 
-def font_masks(assets, values, path, points, width, height):
-    font = ImageFont.truetype(path, points)
+def font_masks(assets, values, path, points, index):
+    font = ImageFont.truetype(path, points, index=index)
     glyphs = []
     for text in values:
+        left, top, right, bottom = font.getbbox(text)
+        width, height = right - left, bottom - top
         mask = Image.new("L", (width, height))
-        draw = ImageDraw.Draw(mask)
-        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-        assert right - left <= width and bottom - top <= height, (text, right, bottom)
-        draw.text((-left, -top + 1), text, font=font, fill=255)
+        ImageDraw.Draw(mask).text((-left, -top), text, font=font, fill=255)
         glyphs.append(assets.add(mask.tobytes(), width, height))
     return glyphs
 
@@ -188,65 +210,74 @@ def write_table(handle, name, kind, values):
 def main():
     parser = argparse.ArgumentParser(description="Render the desk calendar preview into firmware assets.")
     parser.add_argument("--preview", type=Path, help="Path to a local preview HTML fragment.")
+    parser.add_argument("--layouts", type=Path, help="Optional local crop, placement and schedule JSON.")
     args = parser.parse_args()
     local_preview = ROOT / "preview.html"
     preview = args.preview or (local_preview if local_preview.is_file() else ROOT / "examples" / "preview.html")
+    local_layouts = ROOT / "layouts.local.json"
+    layout_file = args.layouts or (
+        local_layouts if preview.resolve() == local_preview and local_layouts.is_file() else None
+    )
+    settings = json.loads(layout_file.read_text(encoding="utf-8")) if layout_file else {}
     chromium = os.environ.get("CALENDAR_CHROMIUM") or (str(MAC_CHROME) if MAC_CHROME.is_file() else None)
 
     assets = AssetPack()
     films = []
     albums = []
     fragment = preview.read_text(encoding="utf-8")
+    film_template = (Path(__file__).parent / "film-card.html").read_text(encoding="utf-8")
     with sync_playwright() as playwright:
         chrome = playwright.chromium.launch(headless=True, executable_path=chromium)
         page = chrome.new_page(
             viewport={"width": 1024, "height": 1140}, device_scale_factor=1, color_scheme="light"
         )
         page.set_content(
-            f"<html lang='zh-CN'><body style='margin:0'>{fragment}"
+            f"<html lang='zh-CN'><body style='margin:0'>{fragment}{film_template}"
             f"<style>{FIRMWARE_STYLE}</style></body></html>"
         )
+        catalog = json.loads(page.locator(".desk-content").text_content())
+        lineup = read_lineup(settings, catalog["films"], catalog["albums"])
+        assert max(len(catalog["films"]), len(catalog["albums"])) <= page.locator("[data-day]").count()
         page.locator('[data-mode="films"]').click()
-        for day in range(5):
-            films.append(render_film(page, assets, day))
-        print("Rendered five movie cards", flush=True)
+        for index, entry in enumerate(catalog["films"]):
+            design = film_presentation(entry, index, settings.get("films", {}))
+            films.append(render_film(page, assets, index, design))
+            print(f"Rendered {design['title']}: {design['placement']}", flush=True)
         page.locator('[data-mode="albums"]').click()
-        for day in range(5):
+        await_images(page)
+        regions = album_touch_regions(page)
+        for day in range(len(catalog["albums"])):
             for palette in PALETTES:
                 albums.append(render_album(page, assets, day, palette))
-            print(f"Rendered album {day + 1}/5 with six palettes", flush=True)
+            print(f"Rendered album {day + 1}/{len(catalog['albums'])} with {len(PALETTES)} palettes", flush=True)
         chrome.close()
 
-    digits = font_masks(
-        assets, (str(day) for day in range(1, 32)),
-        os.environ.get("CALENDAR_DIGIT_FONT", str(MAC_FONTS / "Georgia.ttf")), 77, 112, 85,
-    )
-    cjk = os.environ.get("CALENDAR_CJK_FONT", str(MAC_FONTS / "Songti.ttc"))
-    months = font_masks(
-        assets, "一月 二月 三月 四月 五月 六月 七月 八月 九月 十月 十一月 十二月".split(),
-        cjk, 17, 64, 21,
-    )
-    weekdays = font_masks(
-        assets, (f"星期{day}" for day in "日一二三四五六"), cjk, 17, 64, 21
-    )
+    date_font = os.environ.get("CALENDAR_DIGIT_FONT", str(MAC_AVENIR if MAC_AVENIR.is_file() else MAC_FONTS / "Georgia.ttf"))
+    date_font_index = 5 if Path(date_font) == MAC_AVENIR else 0
+    digits = font_masks(assets, (str(day) for day in range(1, 32)), date_font, 73, date_font_index)
+    months = font_masks(assets, "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), date_font, 25, date_font_index)
     now = datetime.now().astimezone()
     with (MAIN / "calendar_assets.h").open("w") as header:
         header.write(
             "#pragma once\n#include <stdint.h>\n"
             "typedef struct { uint32_t offset, bytes; uint16_t width, height; } image_asset_t;\n"
-            "typedef struct { image_asset_t plate; uint16_t date_x, date_y; } film_asset_t;\n"
             "typedef struct { image_asset_t plate, tracks; uint16_t x, y, view_height; } album_asset_t;\n"
-            f"enum {{ calendar_sample_count = 5, calendar_palette_count = {len(PALETTES)} }};\n"
+            "typedef struct { uint16_t left, top, right, bottom; } touch_region_t;\n"
+            "typedef struct { unsigned film, album; } lineup_entry_t;\n"
+            f"enum {{ calendar_lineup_count = {len(lineup)}, calendar_palette_count = {len(PALETTES)} }};\n"
             f"#define CALENDAR_BUILD_EPOCH INT64_C({int(now.timestamp())})\n"
             f"#define CALENDAR_UTC_OFFSET_SECONDS {int(now.utcoffset().total_seconds())}\n"
         )
-        write_table(header, "calendar_films", "film_asset_t", films)
+        for name, (left, top, right, bottom) in regions.items():
+            assert 0 <= left < right <= SCREEN[0] and 0 <= top < bottom <= SCREEN[1], name
+            header.write(f"static const touch_region_t {name} = {{{left}, {top}, {right}, {bottom}}};\n")
+        write_table(header, "calendar_films", "image_asset_t", films)
         write_table(header, "calendar_albums", "album_asset_t", albums)
+        write_table(header, "calendar_lineup", "lineup_entry_t", [f"{{{film}, {album}}}" for film, album in lineup])
         write_table(header, "calendar_date_digits", "image_asset_t", digits)
         write_table(header, "calendar_date_months", "image_asset_t", months)
-        write_table(header, "calendar_date_weekdays", "image_asset_t", weekdays)
     (MAIN / "calendar_assets.bin").write_bytes(assets.content)
-    print(f"Packed {len(assets.content):,} bytes for 35 screen layouts")
+    print(f"Packed {len(assets.content):,} bytes for {len(films) + len(albums)} screen layouts and {len(lineup)} pairs")
 
 
 if __name__ == "__main__":

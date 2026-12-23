@@ -38,6 +38,11 @@ enum {
     expander_lcd_power = 1 << 6,
     touch_irq_pin = GPIO_NUM_4,
     seconds_per_day = 86400,
+    morning_hour = 6,
+    evening_hour = 18,
+    date_right = 764,
+    date_baseline = 94,
+    date_spacing = 8,
 };
 
 typedef struct {
@@ -71,12 +76,12 @@ static const album_asset_t *album_layout;
 static nvs_handle_t settings;
 static bool have_settings;
 
-static bool show_album = true;
+static bool show_album;
 static unsigned palette;
-static int browse_days;
+static int browse_slots;
 static int scroll_y;
-static int64_t observed_day;
-static unsigned active_sample;
+static int64_t observed_slot;
+static lineup_entry_t active_pair;
 static unsigned displayed_frames;
 
 static bool on_vertical_sync(esp_lcd_panel_handle_t handle, const esp_lcd_rgb_panel_event_data_t *event, void *context)
@@ -209,9 +214,12 @@ static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
     ESP_ERROR_CHECK(output.width == image.width && output.height == image.height ? ESP_OK : ESP_ERR_INVALID_SIZE);
 }
 
-static int64_t current_calendar_day(void)
+static int64_t current_calendar_slot(void)
 {
-    return ((int64_t)time(NULL) + CALENDAR_UTC_OFFSET_SECONDS) / seconds_per_day;
+    const int64_t local_seconds = (int64_t)time(NULL) + CALENDAR_UTC_OFFSET_SECONDS;
+    const int64_t seconds_since_morning = local_seconds - morning_hour * 3600;
+    const bool is_evening = seconds_since_morning % seconds_per_day >= (evening_hour - morning_hour) * 3600;
+    return (seconds_since_morning / seconds_per_day) * 2 + is_evening;
 }
 
 static void save_setting(const char *key, int64_t value)
@@ -259,27 +267,26 @@ static void initialize_calendar(void)
     if (time(NULL) < epoch) {
         set_calendar_time(epoch);
     }
-    observed_day = current_calendar_day();
+    observed_slot = current_calendar_slot();
 }
 
-static unsigned select_sample(void)
+static lineup_entry_t select_pair(int64_t slot)
 {
-    static const uint8_t order[calendar_sample_count] = {0, 3, 1, 4, 2};
     const int64_t start_day = (CALENDAR_BUILD_EPOCH + CALENDAR_UTC_OFFSET_SECONDS) / seconds_per_day;
-    const int position = (observed_day + browse_days - start_day) % calendar_sample_count;
-    return order[(position + calendar_sample_count) % calendar_sample_count];
+    const int position = (slot - start_day * 2) % calendar_lineup_count;
+    return calendar_lineup[(position + calendar_lineup_count) % calendar_lineup_count];
 }
 
-static uint16_t blend_calendar_ink(uint16_t pixel, unsigned opacity)
+static uint16_t blend_date_ink(uint16_t pixel, uint16_t ink, unsigned opacity)
 {
     const unsigned inverse = 255 - opacity;
-    const unsigned red = (((pixel >> 11) & 31) * inverse + 6 * opacity + 127) / 255;
-    const unsigned green = (((pixel >> 5) & 63) * inverse + 10 * opacity + 127) / 255;
-    const unsigned blue = ((pixel & 31) * inverse + 4 * opacity + 127) / 255;
+    const unsigned red = ((pixel >> 11) * inverse + (ink >> 11) * opacity + 127) / 255;
+    const unsigned green = (((pixel >> 5) & 63) * inverse + ((ink >> 5) & 63) * opacity + 127) / 255;
+    const unsigned blue = ((pixel & 31) * inverse + (ink & 31) * opacity + 127) / 255;
     return (red << 11) | (green << 5) | blue;
 }
 
-static void draw_date_mask(image_asset_t glyph, unsigned x, unsigned y)
+static void draw_date_mask(image_asset_t glyph, unsigned x, unsigned y, uint16_t ink, unsigned strength)
 {
     const uint8_t *mask = artwork + glyph.offset;
     ESP_ERROR_CHECK(x + glyph.width <= screen_width && y + glyph.height <= screen_height ? ESP_OK : ESP_ERR_INVALID_SIZE);
@@ -288,20 +295,29 @@ static void draw_date_mask(image_asset_t glyph, unsigned x, unsigned y)
         for (unsigned column = 0; column < glyph.width; ++column) {
             const uint8_t opacity = *mask++;
             if (opacity) {
-                line[column] = blend_calendar_ink(line[column], opacity);
+                line[column] = blend_date_ink(line[column], ink, opacity * strength / 255);
             }
         }
     }
 }
 
-static void draw_film_date(const film_asset_t *film)
+static void draw_date_glyph(image_asset_t glyph, unsigned x, unsigned baseline)
 {
-    const time_t date_in_timezone = (observed_day + browse_days) * seconds_per_day;
+    const unsigned y = baseline - glyph.height;
+    draw_date_mask(glyph, x + 1, y + 2, 0x1081, 170);
+    draw_date_mask(glyph, x, y, 0xffde, 255);
+}
+
+static void draw_film_date(int64_t day)
+{
+    const time_t date_in_timezone = day * seconds_per_day;
     struct tm date;
     gmtime_r(&date_in_timezone, &date);
-    draw_date_mask(calendar_date_digits[date.tm_mday - 1], film->date_x, film->date_y + 1);
-    draw_date_mask(calendar_date_months[date.tm_mon], film->date_x + 116, film->date_y + 25);
-    draw_date_mask(calendar_date_weekdays[date.tm_wday], film->date_x + 116, film->date_y + 48);
+    const image_asset_t day_digits = calendar_date_digits[date.tm_mday - 1];
+    const image_asset_t month = calendar_date_months[date.tm_mon];
+    const unsigned month_x = date_right - month.width;
+    draw_date_glyph(day_digits, month_x - date_spacing - day_digits.width, date_baseline);
+    draw_date_glyph(month, month_x, date_baseline);
 }
 
 static void present_frame(void)
@@ -326,33 +342,35 @@ static void present_frame(void)
 
 static void log_screen(void)
 {
-    ESP_LOGI(tag, "screen=%s card=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s",
-             show_album ? "album" : "film", active_sample, palette, observed_day + browse_days,
-             scroll_y, displayed_frames, touch ? "ready" : "absent");
+    const int64_t slot = observed_slot + browse_slots;
+    ESP_LOGI(tag, "screen=%s card=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s film=%u album=%u",
+             show_album ? "album" : "film", show_album ? active_pair.album : active_pair.film,
+             palette, slot / 2, scroll_y, displayed_frames, touch ? "ready" : "absent",
+             slot % 2 ? "evening" : "morning", active_pair.film, active_pair.album);
 }
 
 static void open_calendar_card(void)
 {
-    active_sample = select_sample();
+    const int64_t slot = observed_slot + browse_slots;
+    active_pair = select_pair(slot);
     scroll_y = 0;
     album_layout = NULL;
     if (show_album) {
-        album_layout = &calendar_albums[active_sample * calendar_palette_count + palette];
+        album_layout = &calendar_albums[active_pair.album * calendar_palette_count + palette];
         decode_image(album_layout->plate, plate_pixels, frame_bytes);
         decode_image(album_layout->tracks, track_pixels, tracks_capacity_bytes);
     } else {
-        const film_asset_t *film = &calendar_films[active_sample];
-        decode_image(film->plate, plate_pixels, frame_bytes);
-        draw_film_date(film);
+        decode_image(calendar_films[active_pair.film], plate_pixels, frame_bytes);
+        draw_film_date(slot / 2);
     }
     present_frame();
     log_screen();
 }
 
-static void change_day(int difference)
+static void browse_slot(int difference)
 {
-    if (browse_days + difference >= -3650 && browse_days + difference <= 3650) {
-        browse_days += difference;
+    if (browse_slots + difference >= -7300 && browse_slots + difference <= 7300) {
+        browse_slots += difference;
         open_calendar_card();
     }
 }
@@ -387,21 +405,19 @@ static void scroll_tracks(int target)
     }
 }
 
-static void tap_controls(int x, int y)
+static bool contains_point(touch_region_t region, int x, int y)
 {
-    if (y < 425) {
-        return;
-    }
-    if (x >= 20 && x < 116) {
-        change_page(false);
-    } else if (x >= 116 && x < 216) {
+    return x >= region.left && x < region.right && y >= region.top && y < region.bottom;
+}
+
+static void tap_calendar(int x, int y)
+{
+    if (!show_album) {
         change_page(true);
-    } else if (x >= 482 && x < 577) {
+    } else if (contains_point(album_cover, x, y) || contains_point(film_button, x, y)) {
+        change_page(false);
+    } else if (contains_point(palette_button, x, y)) {
         cycle_palette();
-    } else if (x >= 577 && x < 674) {
-        change_day(-1);
-    } else if (x >= 674 && x <= 775) {
-        change_day(1);
     }
 }
 
@@ -454,10 +470,10 @@ static void poll_touch(void)
         gesture.down = false;
         const int dx = last_x - gesture.start_x;
         const int dy = last_y - gesture.start_y;
-        if (!gesture.scrolling && gesture.start_y < 425 && abs(dx) > 85 && abs(dx) > abs(dy)) {
-            change_day(dx < 0 ? 1 : -1);
-        } else if (abs(dx) < 15 && abs(dy) < 15) {
-            tap_controls(gesture.start_x, gesture.start_y);
+        if (!gesture.scrolling && abs(dx) > 85 && abs(dx) > abs(dy)) {
+            browse_slot(dx < 0 ? 1 : -1);
+        } else if (!gesture.scrolling && abs(dx) < 15 && abs(dy) < 15) {
+            tap_calendar(gesture.start_x, gesture.start_y);
         }
     }
 }
@@ -471,9 +487,9 @@ static void handle_serial_command(const char *command)
     } else if (strcmp(command, "album") == 0) {
         change_page(true);
     } else if (strcmp(command, "next") == 0) {
-        change_day(1);
+        browse_slot(1);
     } else if (strcmp(command, "previous") == 0) {
-        change_day(-1);
+        browse_slot(-1);
     } else if (strcmp(command, "palette") == 0) {
         cycle_palette();
     } else if (strncmp(command, "time ", 5) == 0) {
@@ -482,8 +498,8 @@ static void handle_serial_command(const char *command)
         if (*end == '\0' && epoch >= INT64_C(1577836800) && epoch < INT64_C(4102444800)) {
             set_calendar_time(epoch);
             save_setting("epoch", epoch);
-            observed_day = current_calendar_day();
-            browse_days = 0;
+            observed_slot = current_calendar_slot();
+            browse_slots = 0;
             open_calendar_card();
         }
     }
@@ -539,10 +555,10 @@ void app_main(void)
     for (;;) {
         poll_serial();
         poll_touch();
-        const int64_t latest_day = current_calendar_day();
-        if (latest_day != observed_day) {
-            observed_day = latest_day;
-            browse_days = 0;
+        const int64_t latest_slot = current_calendar_slot();
+        if (latest_slot != observed_slot) {
+            observed_slot = latest_slot;
+            browse_slots = 0;
             save_setting("epoch", time(NULL));
             open_calendar_card();
         }
