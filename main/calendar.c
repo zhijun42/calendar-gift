@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "calendar_assets.h"
+#include "wifi_station.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/uart.h"
@@ -56,7 +57,7 @@ typedef struct {
 } touch_gesture_t;
 
 typedef struct {
-    char command[32];
+    char command[256];
     size_t length;
     bool overflow;
 } serial_input_t;
@@ -488,10 +489,15 @@ static void poll_touch(void)
     }
 }
 
-static void handle_serial_command(const char *command)
+static void handle_serial_command(char *command)
 {
     if (strcmp(command, "status") == 0) {
         log_screen();
+    } else if (strncmp(command, "wifi ", 5) == 0 && have_settings) {
+        esp_err_t result = station_usb_setup(command + 5);
+        if (result != ESP_OK) {
+            ESP_LOGE(tag, "Wi-Fi setup failed: %s", esp_err_to_name(result));
+        }
     } else if (strcmp(command, "film") == 0) {
         change_page(false);
     } else if (strcmp(command, "album") == 0) {
@@ -522,6 +528,7 @@ static void dispatch_serial_bytes(serial_input_t *input, const uint8_t *data, in
             if (input->length && !input->overflow) {
                 input->command[input->length] = '\0';
                 handle_serial_command(input->command);
+                memset(input->command, 0, input->length);
             }
             input->length = 0;
             input->overflow = false;
@@ -537,7 +544,7 @@ static void poll_serial(void)
 {
     static serial_input_t usb_input;
     static serial_input_t uart_input;
-    uint8_t data[32];
+    uint8_t data[256];
     int bytes = usb_serial_jtag_read_bytes(data, sizeof(data), 0);
     dispatch_serial_bytes(&usb_input, data, bytes);
     bytes = uart_read_bytes(UART_NUM_0, data, sizeof(data), 0);
@@ -562,10 +569,14 @@ void app_main(void)
                           expander_touch_reset | expander_lcd_backlight;
     ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &lines, 1, 50));
     ESP_LOGI(tag, "LCD7 calendar ready, %ux%u", screen_width, screen_height);
+    if (have_settings) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(station_start(settings));
+    }
 
     for (;;) {
         poll_serial();
         poll_touch();
+        station_poll();
         const int64_t latest_slot = current_calendar_slot();
         if (latest_slot != observed_slot) {
             observed_slot = latest_slot;
