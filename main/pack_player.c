@@ -32,13 +32,13 @@ static void log_record(const char *event, const play_record_t *record)
 
 bool player_open(nvs_handle_t settings)
 {
-    if (!catalog) {
-        catalog = calloc(pack_sd_count(), sizeof(*catalog));
-        if (!catalog) {
-            return false;
-        }
+    pool_item_t *items = calloc(pack_sd_count(), sizeof(*items));
+    if (!items) {
+        return false;
     }
     pack_pool_close(&pool);
+    free(catalog);
+    catalog = items;
     pack_sd_catalog(catalog);
     play_record_t last = {0};
 #ifndef CALENDAR_POOL_SANDBOX
@@ -54,6 +54,20 @@ bool player_open(nvs_handle_t settings)
     }
     ESP_LOGI(tag, "restored=%u file=%s", (unsigned)pool.length, HISTORY_PATH);
     return true;
+}
+
+bool player_prepare_catalog(pool_item_t *items, size_t count)
+{
+    pack_pool_t candidate = pool;
+    return pack_pool_rebind(&candidate, items, count);
+}
+
+void player_activate_catalog(pool_item_t *items, size_t count)
+{
+    free(catalog);
+    catalog = items;
+    pool.items = items;
+    pool.count = count;
 }
 
 void player_choose(uint32_t day)
@@ -110,8 +124,12 @@ void player_status(bool history)
     if (last) {
         log_record("latest", last);
     }
+    unsigned total = 0;
+    for (size_t i = 0; i < pool.count; ++i) {
+        total += pool.items[i].available;
+    }
     ESP_LOGI(tag, "count=%u remaining=%u total=%u blocked=%u", (unsigned)pool.length,
-             (unsigned)pack_pool_remaining(&pool), (unsigned)pool.count, pool.blocked);
+             (unsigned)pack_pool_remaining(&pool), total, pool.blocked);
 }
 
 #ifdef CALENDAR_POOL_SANDBOX

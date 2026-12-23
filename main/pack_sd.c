@@ -14,6 +14,11 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
+#ifdef CALENDAR_PACK_SYNC
+#include "esp_jpeg_dec.h"
+#include "esp_random.h"
+#include "pack_player.h"
+#endif
 
 enum { header_bytes = 1024, images_per_period = 14, image_count = 28, chunk = 8192 };
 
@@ -53,6 +58,66 @@ static SemaphoreHandle_t io_lock;
 static DMA_ATTR uint8_t bounce[chunk];
 static const unsigned pack_count = sizeof(seeds) / sizeof(seeds[0]);
 
+#ifdef CALENDAR_PACK_SYNC
+static pack_index_t *active;
+static nvs_handle_t sync_settings;
+
+static const char *index_path(uint32_t generation)
+{
+    return generation % 2 ? "/sd/LCD7P2/SYNC1.IDX" : "/sd/LCD7P2/SYNC0.IDX";
+}
+
+static void entry_path(char path[32], const pack_entry_t *entry)
+{
+    const uint8_t *d = entry->digest;
+    snprintf(path, 32, "0:/LCD7P2/%02X%02X%02X%02X.PAK", d[0], d[1], d[2], d[3]);
+}
+
+const pack_index_t *pack_sd_index(void)
+{
+    return active;
+}
+
+static bool restore_index(void)
+{
+    if (nvs_open("pack_sync", NVS_READWRITE, &sync_settings) != ESP_OK) {
+        return false;
+    }
+    uint32_t generation = 0;
+    esp_err_t result = nvs_get_u32(sync_settings, "generation", &generation);
+    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) {
+        return false;
+    }
+    if (generation) {
+        active = pack_index_load(index_path(generation), generation);
+        if (!active && generation > 1) {
+            ESP_LOGW(tag, "Invalid index, trying previous generation");
+            active = pack_index_load(index_path(generation - 1), generation - 1);
+        }
+        if (active) {
+            return true;
+        }
+        ESP_LOGE(tag, "No valid saved index; using built-in Packs");
+    }
+    active = pack_index_alloc(pack_count);
+    if (!active) {
+        return false;
+    }
+    active->count = pack_count;
+    for (unsigned i = 0; i < pack_count; i++) {
+        pack_header_t header;
+        memcpy(&header, seeds[i].header, sizeof(header));
+        pack_entry_t *entry = &active->rows[i];
+        memcpy(entry->pack.id, header.id, sizeof(header.id));
+        entry->pack.revision = header.revision;
+        entry->bytes = header.bytes;
+        entry->header_crc = esp_crc32_le(0, seeds[i].header, header_bytes);
+        memcpy(entry->digest, seeds[i].sha256, sizeof(entry->digest));
+    }
+    return true;
+}
+#endif
+
 esp_err_t pack_sd_mount(void)
 {
     io_lock = xSemaphoreCreateMutex();
@@ -76,8 +141,12 @@ esp_err_t pack_sd_mount(void)
         spi_bus_free(host.slot);
         return err;
     }
+#ifdef CALENDAR_PACK_SYNC
+    ESP_RETURN_ON_FALSE(restore_index(), ESP_FAIL, tag, "Pack index");
+#endif
     mounted = true;
-    ESP_LOGI(tag, "mounted sectors=%d clock_khz=%d packs=%u", card->csd.capacity, card->real_freq_khz, pack_count);
+    ESP_LOGI(tag, "mounted sectors=%d clock_khz=%d packs=%u", card->csd.capacity, card->real_freq_khz,
+             (unsigned)pack_sd_count());
     return ESP_OK;
 }
 
@@ -197,15 +266,52 @@ static image_asset_t descriptor(pack_image_t image)
     return (image_asset_t){image.offset, image.bytes, image.width, image.height};
 }
 
-static bool read_page(FIL *file, const pack_seed_t *seed, unsigned index, bool album, pack_page_t *page)
+static bool valid_header(const pack_header_t *h, uint32_t length)
 {
-    pack_header_t header;
-    // The local test catalog pins the complete index, including the per-image checksums.
-    if (!read_exact(file, &header, sizeof(header)) || memcmp(&header, seed->header, sizeof(header)) ||
-        memcmp(header.magic, "LCDP", 4) || header.format != 1 || header.header_size != sizeof(header) ||
-        f_size(file) != header.bytes) {
+    if (memcmp(h->magic, "LCDP", 4) || h->format != 1 || h->header_size != sizeof(*h) ||
+        h->bytes != length || length < header_bytes || !h->revision || h->has_place > 1 ||
+        !memchr(h->label, 0, sizeof(h->label)) || h->latitude < -90000000 || h->latitude > 90000000 ||
+        h->longitude < -180000000 || h->longitude > 180000000) {
         return false;
     }
+    size_t offset = header_bytes;
+    for (int i = 0; i < image_count; i++) {
+        const pack_image_t *image = &h->images[i];
+        if (image->offset != offset || image->bytes < 4 || image->bytes > 512 * 1024 ||
+            image->bytes > length - offset || image->reserved) {
+            return false;
+        }
+        if (i % images_per_period >= 3 && (i & 1)) {
+            if (!image->width || !image->view_height || image->height < image->view_height ||
+                image->x + image->width > 800 || image->y + image->view_height > 480 ||
+                (size_t)image->width * image->height > 304 * 494) {
+                return false;
+            }
+        } else if (image->width != 800 || image->height != 480 || image->x || image->y || image->view_height) {
+            return false;
+        }
+        offset += image->bytes;
+    }
+    return offset == length;
+}
+
+static bool read_page(FIL *file, unsigned record, unsigned index, bool album, pack_page_t *page)
+{
+    pack_header_t header;
+    if (!read_exact(file, &header, sizeof(header)) || !valid_header(&header, f_size(file))) {
+        return false;
+    }
+#ifdef CALENDAR_PACK_SYNC
+    const pack_entry_t *entry = &active->rows[record];
+    if (esp_crc32_le(0, (uint8_t *)&header, sizeof(header)) != entry->header_crc ||
+        memcmp(header.id, entry->pack.id, 16) || header.revision != entry->pack.revision) {
+        return false;
+    }
+#else
+    if (memcmp(&header, seeds[record].header, sizeof(header))) {
+        return false;
+    }
+#endif
     const pack_image_t plate = header.images[index];
     const pack_image_t tracks = album ? header.images[index + 1] : (pack_image_t){0};
     if (plate.offset > header.bytes || plate.bytes > header.bytes - plate.offset ||
@@ -234,12 +340,28 @@ static bool read_page(FIL *file, const pack_seed_t *seed, unsigned index, bool a
 
 size_t pack_sd_count(void)
 {
+#ifdef CALENDAR_PACK_SYNC
+    if (active) {
+        return active->count;
+    }
+#endif
     return pack_count;
 }
 
 void pack_sd_catalog(pool_item_t *items)
 {
     xSemaphoreTake(io_lock, portMAX_DELAY);
+#ifdef CALENDAR_PACK_SYNC
+    pack_index_items(active, items);
+    for (unsigned i = 0; i < active->count; ++i) {
+        char path[32];
+        entry_path(path, &active->rows[i]);
+        FILINFO info;
+        if (f_stat(path, &info) != FR_OK || info.fsize != active->rows[i].bytes || (info.fattrib & AM_DIR)) {
+            items[i].available = false;
+        }
+    }
+#else
     for (unsigned i = 0; i < pack_count; ++i) {
         pack_header_t header;
         memcpy(&header, seeds[i].header, sizeof(header));
@@ -251,18 +373,22 @@ void pack_sd_catalog(pool_item_t *items)
         items[i].available = f_stat(path, &info) == FR_OK && info.fsize == header.bytes &&
                              !(info.fattrib & AM_DIR);
     }
+#endif
     xSemaphoreGive(io_lock);
 }
 
 bool pack_sd_read(unsigned number, bool evening, unsigned image, pack_page_t *page)
 {
-    if (!mounted || !number || number > pack_count || image >= images_per_period || (image >= 2 && image % 2)) {
+    if (!mounted || !number || number > pack_sd_count() || image >= images_per_period || (image >= 2 && image % 2)) {
         return false;
     }
     const unsigned index = number - 1;
-    const pack_seed_t *seed = &seeds[index];
     char path[32];
-    snprintf(path, sizeof(path), "0:/LCD7P2/%s", seed->file);
+#ifdef CALENDAR_PACK_SYNC
+    entry_path(path, &active->rows[index]);
+#else
+    snprintf(path, sizeof(path), "0:/LCD7P2/%s", seeds[index].file);
+#endif
     xSemaphoreTake(io_lock, portMAX_DELAY);
     FIL *file = calloc(1, sizeof(*file));
     if (!file || f_open(file, path, FA_READ) != FR_OK) {
@@ -271,7 +397,7 @@ bool pack_sd_read(unsigned number, bool evening, unsigned image, pack_page_t *pa
         return false;
     }
     unsigned entry = (evening ? images_per_period : 0) + image;
-    bool ok = read_page(file, seed, entry, image >= 2, page);
+    bool ok = read_page(file, index, entry, image >= 2, page);
     if (f_close(file) != FR_OK && ok) {
         free(page->jpeg);
         ok = false;
@@ -281,3 +407,149 @@ bool pack_sd_read(unsigned number, bool evening, unsigned image, pack_page_t *pa
     page->number = index + 1;
     return ok;
 }
+
+#ifdef CALENDAR_PACK_SYNC
+static bool validate_image(const pack_image_t *image, uint8_t *jpeg, uint8_t *pixels)
+{
+    if (esp_crc32_le(0, jpeg, image->bytes) != image->crc || jpeg[0] != 0xff || jpeg[1] != 0xd8 ||
+        jpeg[image->bytes - 2] != 0xff || jpeg[image->bytes - 1] != 0xd9) {
+        return false;
+    }
+    jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+    config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    jpeg_dec_handle_t decoder;
+    if (jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK) {
+        return false;
+    }
+    jpeg_dec_io_t io = {.inbuf = jpeg, .inbuf_len = image->bytes, .outbuf = pixels};
+    jpeg_dec_header_info_t info;
+    int bytes;
+    bool ok = jpeg_dec_parse_header(decoder, &io, &info) == JPEG_ERR_OK &&
+              info.width == image->width && info.height == image->height &&
+              jpeg_dec_get_outbuf_len(decoder, &bytes) == JPEG_ERR_OK && bytes > 0 && bytes <= 800 * 480 * 2 &&
+              jpeg_dec_process(decoder, &io) == JPEG_ERR_OK;
+    jpeg_dec_close(decoder);
+    return ok;
+}
+
+static bool verify_upload(const char *path, const pack_entry_t *entry)
+{
+    FIL *file = calloc(1, sizeof(*file));
+    if (!file || f_open(file, path, FA_READ) != FR_OK) {
+        free(file);
+        return false;
+    }
+    pack_header_t header;
+    xSemaphoreTake(io_lock, portMAX_DELAY);
+    bool ok = read_exact(file, &header, sizeof(header)) && f_size(file) == entry->bytes &&
+              valid_header(&header, entry->bytes) && !memcmp(entry->pack.id, header.id, 16) &&
+              entry->pack.revision == header.revision &&
+              esp_crc32_le(0, (uint8_t *)&header, sizeof(header)) == entry->header_crc;
+    xSemaphoreGive(io_lock);
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    ok = ok && mbedtls_sha256_starts(&sha, 0) == 0 &&
+         mbedtls_sha256_update(&sha, (uint8_t *)&header, sizeof(header)) == 0;
+    // Never borrow a live LCD or neighbor buffer while the user can still turn pages.
+    uint8_t *pixels = ok ? heap_caps_aligned_alloc(16, 800 * 480 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+    ok = ok && pixels;
+    for (int i = 0; ok && i < image_count; ++i) {
+        const pack_image_t *image = &header.images[i];
+        uint8_t *jpeg = heap_caps_aligned_alloc(16, image->bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        for (size_t pos = 0; jpeg && ok && pos < image->bytes; pos += chunk) {
+            unsigned n = image->bytes - pos > chunk ? chunk : image->bytes - pos;
+            xSemaphoreTake(io_lock, portMAX_DELAY);
+            ok = read_exact(file, jpeg + pos, n);
+            xSemaphoreGive(io_lock);
+        }
+        ok = ok && jpeg && mbedtls_sha256_update(&sha, jpeg, image->bytes) == 0 && validate_image(image, jpeg, pixels);
+        free(jpeg);
+        if (!ok) {
+            ESP_LOGE(tag, "Upload validation failed at image %d", i);
+        }
+        vTaskDelay(1);
+    }
+    uint8_t digest[32];
+    ok = ok && mbedtls_sha256_finish(&sha, digest) == 0 && !memcmp(entry->digest, digest, sizeof(digest));
+    mbedtls_sha256_free(&sha);
+    free(pixels);
+    ok = f_close(file) == FR_OK && ok;
+    free(file);
+    return ok;
+}
+
+bool pack_sd_probe(const pack_entry_t *entry, bool *ready)
+{
+    char path[32];
+    entry_path(path, entry);
+    FRESULT status = f_stat(path, NULL);
+    *ready = status == FR_OK && verify_upload(path, entry);
+    return status == FR_NO_FILE || *ready;
+}
+
+bool pack_sd_upload(const pack_entry_t *entry, pack_receive_t receive, void *context)
+{
+    char path[32], temp[32];
+    entry_path(path, entry);
+    snprintf(temp, sizeof(temp), "0:/LCD7P2/%08X.TMP", (unsigned)esp_random());
+    FIL *file = calloc(1, sizeof(*file));
+    uint8_t *buffer = heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!file || !buffer || f_open(file, temp, FA_CREATE_NEW | FA_WRITE) != FR_OK) {
+        free(file);
+        free(buffer);
+        return false;
+    }
+    bool ok = true;
+    for (size_t pos = 0; ok && pos < entry->bytes; pos += chunk) {
+        size_t n = entry->bytes - pos > chunk ? chunk : entry->bytes - pos;
+        size_t used = 0;
+        while (used < n) {
+            int got = receive(context, buffer + used, n - used);
+            if (got <= 0) {
+                ok = false;
+                break;
+            }
+            used += got;
+        }
+        if (ok) {
+            xSemaphoreTake(io_lock, portMAX_DELAY);
+            ok = write_exact(file, buffer, n);
+            xSemaphoreGive(io_lock);
+        }
+    }
+    ok = f_close(file) == FR_OK && ok;
+    free(file);
+    free(buffer);
+    if (!ok || !verify_upload(temp, entry) || f_rename(temp, path) != FR_OK) {
+        if (f_unlink(temp) != FR_OK) {
+            ESP_LOGW(tag, "Incomplete transfer remains at %s", temp);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool pack_sd_activate(pack_index_t *next)
+{
+    // The display task has drained the prefetch worker. Only swap tables at this boundary.
+    if (next->generation != active->generation + 1) {
+        return false;
+    }
+    pool_item_t *items = calloc(next->count, sizeof(*items));
+    if (!items) {
+        return false;
+    }
+    pack_index_items(next, items);
+    // After committing the selector there must be no allocation or validation left that could fail.
+    if (!player_prepare_catalog(items, next->count) || !pack_index_save(index_path(next->generation), next) ||
+        nvs_set_u32(sync_settings, "generation", next->generation) != ESP_OK || nvs_commit(sync_settings) != ESP_OK) {
+        free(items);
+        return false;
+    }
+    player_activate_catalog(items, next->count);
+    free(active);
+    active = next;
+    ESP_LOGI(tag, "Activated generation=%u records=%u", (unsigned)active->generation, (unsigned)active->count);
+    return true;
+}
+#endif

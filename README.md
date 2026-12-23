@@ -40,6 +40,8 @@ ctest --test-dir build-swipe-test --output-on-failure
 
 ## microSD 内容池
 
+已安装第四阶段固件的日历可以从配对的 Mac 接收 [Wi-Fi 增量发布](docs/pack-sync.md)。在项目根目录运行 `.venv/bin/python tools/publish.py --status` 查询当前清单。日常增补已有的 Pack 文件无需 USB、重新编译或重启。
+
 使用 [Pack 构建与安装流程](tests/packs/README.md)准备 SD 卡后，可以启用[随机内容池](tests/pool/README.md)。设备每天选取一个 Pack，锁定当天早晚六页，轮内不重复。展示历史保存在卡上，串口发送 `history` 可查询。普通 Flash 构建不读取内容池。
 
 没有安装 Chrome 时，可在安装 Python 依赖后运行 `.venv/bin/python -m playwright install chromium`。也可以使用 `CALENDAR_CHROMIUM` 和 `CALENDAR_DIGIT_FONT` 指定浏览器和日期字体的路径。

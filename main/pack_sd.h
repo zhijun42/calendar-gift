@@ -4,6 +4,14 @@
 #include "calendar_assets.h"
 #include "esp_err.h"
 #include "pack_pool.h"
+#ifdef CALENDAR_PACK_SYNC
+#include "pack_index.h"
+typedef int (*pack_receive_t)(void *ctx, void *buffer, size_t length);
+const pack_index_t *pack_sd_index(void);
+bool pack_sd_probe(const pack_entry_t *entry, bool *ready);
+bool pack_sd_upload(const pack_entry_t *entry, pack_receive_t receive, void *context);
+bool pack_sd_activate(pack_index_t *next);
+#endif
 
 typedef struct {
     unsigned number;

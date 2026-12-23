@@ -4,6 +4,8 @@
 #include "nvs.h"
 
 bool player_open(nvs_handle_t settings);
+bool player_prepare_catalog(pool_item_t *items, size_t count);
+void player_activate_catalog(pool_item_t *items, size_t count);
 void player_choose(uint32_t day);
 bool player_pending(void);
 void player_reject(unsigned number);

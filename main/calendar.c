@@ -6,6 +6,9 @@
 #include <time.h>
 
 #include "calendar_assets.h"
+#ifdef CALENDAR_PACK_SYNC
+#include "pack_sync.h"
+#endif
 #ifdef CALENDAR_PACK_TEST
 #include "pack_sd.h"
 #include "esp_crc.h"
@@ -311,6 +314,11 @@ static void initialize_display(void)
             tracks_capacity_bytes = bytes;
         }
     }
+#ifdef CALENDAR_PACK_SYNC
+    if (tracks_capacity_bytes < 304 * 494 * sizeof(uint16_t)) {
+        tracks_capacity_bytes = 304 * 494 * sizeof(uint16_t);
+    }
+#endif
     current.pixels = heap_caps_aligned_alloc(16, frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     current.tracks = heap_caps_aligned_alloc(16, tracks_capacity_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(current.pixels && current.tracks ? ESP_OK : ESP_ERR_NO_MEM);
@@ -548,6 +556,14 @@ static void log_screen(void)
     }
     const int64_t slot = current.key.slot;
     static const char *const names[] = {[PAGE_FILM] = "film", [PAGE_ALBUM] = "album", [PAGE_SOMEWHERE] = "somewhere"};
+#ifdef CALENDAR_PACK_SYNC
+    if (current.pack) {
+        ESP_LOGI(tag, "screen=%s pack=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s",
+                 names[calendar_page], current.pack, palette, slot / 2, scroll_y, displayed_frames,
+                 touch ? "ready" : "absent", slot % 2 ? "evening" : "morning");
+        return;
+    }
+#endif
     unsigned card = calendar_page == PAGE_ALBUM ? active_pair.album : active_pair.film;
 #if SOMEWHERE_DAY_COUNT
     if (calendar_page == PAGE_SOMEWHERE) {
@@ -1333,6 +1349,11 @@ void app_main(void)
         esp_err_t err = station_start(settings);
         if (err == ESP_OK) {
             ESP_ERROR_CHECK_WITHOUT_ABORT(photo_server_start());
+#ifdef CALENDAR_PACK_SYNC
+            if (use_packs) {
+                ESP_ERROR_CHECK_WITHOUT_ABORT(pack_sync_start());
+            }
+#endif
             if (!station_view()->configured) {
                 open_wifi_settings();
             }
@@ -1348,6 +1369,9 @@ void app_main(void)
                     pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     for (;;) {
         photo_server_poll(pin_photo);
+#ifdef CALENDAR_PACK_SYNC
+        pack_sync_poll(gesture.down || swipe.settling || wifi_ui_active() || menu_deadline, release_neighbors);
+#endif
         poll_serial();
         poll_touch();
         prefetch();

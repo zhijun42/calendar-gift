@@ -64,7 +64,7 @@ def history():
     while True:
         m = wait(r"history day=(\d+) id=([a-f0-9]{32}) rev=(\d+) round=(\d+)|count=(\d+) remaining=(\d+) total=(\d+) blocked=(\d+)")
         if m[5]:
-            assert len(entries) == int(m[5]) and int(m[7]) == len(IDS) and int(m[8]) == 0
+            assert len(entries) == int(m[5]) and int(m[7]) == len(set(IDS)) and int(m[8]) == 0
             return entries, int(m[6])
         entries.append((int(m[1]), m[2], int(m[3]), int(m[4])))
 
@@ -122,6 +122,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
     parser.add_argument("--sandbox", action="store_true")
+    parser.add_argument("--sync", action="store_true", help="Resolve device Pack numbers from the Wi-Fi catalog")
     args = parser.parse_args()
     if not __debug__:
         raise SystemExit("Run without Python -O")
@@ -130,6 +131,17 @@ if __name__ == "__main__":
         port.dtr = port.rts = False
         port.open()
         name, recovered = boot()
+        if args.sync:
+            from tools.publish import Publisher, parse_records
+            wait(r"Ready http://calendar-gift\.local/", timeout=45)
+            client = Publisher()
+            try:
+                version, records = parse_records(client.request("GET"))
+            finally:
+                client.connection.close()
+            CATALOG = [{"id": str(p.id), "revision": p.revision} for p in records]
+            IDS = [p.id.hex for p in records]
+            print(f"Wi-Fi generation={version} records={len(records)}")
         if args.sandbox:
             sandbox(name)
         else:

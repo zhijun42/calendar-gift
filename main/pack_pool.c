@@ -38,7 +38,7 @@ static unsigned number_for(const pack_pool_t *pool, const pack_identity_t *pack)
 {
     for (size_t i = 0; i < pool->count; ++i) {
         const pool_item_t *item = &pool->items[i];
-        if (item->available && same_id(&item->pack, pack) && item->pack.revision == pack->revision) {
+        if ((item->available || item->archived) && same_id(&item->pack, pack) && item->pack.revision == pack->revision) {
             return i + 1;
         }
     }
@@ -55,7 +55,6 @@ static void remember(pack_pool_t *pool, const play_record_t *record)
     for (size_t i = 0; i < pool->count; ++i) {
         if (same_id(&pool->items[i].pack, &record->pack)) {
             pool->items[i].last_round = record->round;
-            break;
         }
     }
 }
@@ -101,17 +100,31 @@ static bool replay(pack_pool_t *pool)
     return true;
 }
 
-bool pack_pool_open(pack_pool_t *pool, const char *path, pool_item_t *items, size_t count,
-                    const play_record_t *backup)
+bool pack_pool_rebind(pack_pool_t *pool, pool_item_t *items, size_t count)
 {
-    *pool = (pack_pool_t){.items = items, .count = count, .path = path};
     for (size_t i = 0; i < count; ++i) {
         items[i].last_round = 0;
         for (size_t j = 0; j < i; ++j) {
-            if (same_id(&items[i].pack, &items[j].pack)) {
+            if (same_id(&items[i].pack, &items[j].pack) &&
+                (!items[j].archived || items[j].pack.revision >= items[i].pack.revision)) {
                 return false;
             }
         }
+    }
+    pool->items = items;
+    pool->count = count;
+    for (size_t i = 0; i < pool->length; ++i) {
+        remember(pool, &pool->history[i]);
+    }
+    return true;
+}
+
+bool pack_pool_open(pack_pool_t *pool, const char *path, pool_item_t *items, size_t count,
+                    const play_record_t *backup)
+{
+    *pool = (pack_pool_t){.path = path};
+    if (!pack_pool_rebind(pool, items, count)) {
+        return false;
     }
     if (!replay(pool)) {
         pack_pool_close(pool);
