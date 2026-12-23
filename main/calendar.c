@@ -8,6 +8,7 @@
 #include "calendar_assets.h"
 #include "photo_server.h"
 #include "wifi_station.h"
+#include "wifi_ui.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/uart.h"
@@ -53,6 +54,8 @@ typedef struct {
     bool down;
     bool along_tracks;
     bool scrolling;
+    bool held;
+    int64_t started;
 } touch_gesture_t;
 
 typedef struct {
@@ -64,6 +67,7 @@ typedef struct {
 static const char *tag = "desk_calendar";
 static const uint8_t *artwork;
 static bool photo_pinned;
+static int64_t menu_deadline;
 
 static esp_lcd_panel_handle_t panel;
 static esp_lcd_touch_handle_t touch;
@@ -331,17 +335,35 @@ static void draw_film_date(int64_t day)
     draw_date_glyph(month, month_x, date_baseline);
 }
 
+static void open_wifi_settings(void)
+{
+    menu_deadline = 0;
+    wifi_ui_open(artwork + WIFI_GLYPH_OFFSET, esp_timer_get_time() / 1000);
+    ESP_LOGI(tag, "Wi-Fi settings %s", wifi_ui_active() ? "open" : "unavailable");
+}
+
+static void draw_controls(uint16_t *frame)
+{
+    if (menu_deadline) {
+        image_asset_t menu = photo_pinned ? ui_photo : (have_settings && photo_saved(settings) ? ui_calendar : ui_empty);
+        decode_image(menu, frame + screen_width * (screen_height - menu.height),
+                     menu.height * screen_width * sizeof(*frame));
+    }
+}
+
 static void present_frame(void)
 {
     uint16_t *frame = frame_buffers[next_frame];
-    memcpy(frame, plate_pixels, frame_bytes);
-    if (album_layout) {
+    const uint16_t *wifi = wifi_ui_pixels();
+    memcpy(frame, wifi ? wifi : plate_pixels, frame_bytes);
+    if (!wifi && album_layout) {
         const unsigned width = album_layout->tracks.width;
         for (unsigned y = 0; y < album_layout->view_height; ++y) {
             uint16_t *target = frame + (album_layout->y + y) * screen_width + album_layout->x;
             memcpy(target, track_pixels + (scroll_y + y) * width, width * sizeof(uint16_t));
         }
     }
+    draw_controls(frame);
     xSemaphoreTake(vertical_sync, 0);
     ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, 0, screen_width, screen_height, frame));
     if (xSemaphoreTake(vertical_sync, pdMS_TO_TICKS(80)) != pdTRUE) {
@@ -366,8 +388,12 @@ static void log_screen(void)
 
 static esp_err_t pin_photo(uint8_t *jpeg, size_t size)
 {
+    if (wifi_ui_active()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     esp_err_t result = photo_replace(settings, jpeg, size, plate_pixels);
     if (result == ESP_OK) {
+        menu_deadline = 0;
         photo_pinned = true;
         album_layout = NULL;
         present_frame();
@@ -399,6 +425,7 @@ static void open_calendar_card(void)
 
 static void switch_display(bool photo)
 {
+    menu_deadline = 0;
     if (!have_settings || photo == photo_pinned) {
         present_frame();
         return;
@@ -419,6 +446,12 @@ static void switch_display(bool photo)
     } else {
         present_frame();
     }
+}
+
+static void show_menu(void)
+{
+    menu_deadline = esp_timer_get_time() + 6000000;
+    present_frame();
 }
 
 static void browse_slot(int difference)
@@ -466,7 +499,20 @@ static bool contains_point(touch_region_t region, int x, int y)
 
 static void tap_calendar(int x, int y)
 {
-    if (!show_album) {
+    if (menu_deadline) {
+        menu_deadline = 0;
+        if (contains_point(ui_wifi_region, x, y)) {
+            open_wifi_settings();
+        } else if (contains_point(ui_photo_region, x, y)) {
+            switch_display(true);
+        } else if (contains_point(ui_calendar_region, x, y)) {
+            switch_display(false);
+        } else {
+            present_frame();
+        }
+    } else if (photo_pinned) {
+        show_menu();
+    } else if (!show_album) {
         change_page(true);
     } else if (contains_point(album_cover, x, y) || contains_point(film_button, x, y)) {
         change_page(false);
@@ -481,10 +527,6 @@ static void poll_touch(void)
     static int last_x;
     static int last_y;
     static int64_t touch_error_at_ms;
-    if (photo_pinned) {
-        gesture.down = false;
-        return;
-    }
     if (!touch) {
         return;
     }
@@ -503,6 +545,11 @@ static void poll_touch(void)
     if (result != ESP_OK) {
         return;
     }
+    if (wifi_ui_active()) {
+        gesture.down = false;
+        wifi_ui_touch(count != 0, count ? point.x : 0, count ? point.y : 0);
+        return;
+    }
     if (count) {
         last_x = point.x;
         last_y = point.y;
@@ -512,13 +559,23 @@ static void poll_touch(void)
                 .start_y = last_y,
                 .scroll_start_y = scroll_y,
                 .down = true,
-                .along_tracks = album_layout && last_x >= album_layout->x - 10 &&
+                .started = esp_timer_get_time(),
+                .along_tracks = !menu_deadline && album_layout && last_x >= album_layout->x - 10 &&
                                last_y >= album_layout->y && last_y < album_layout->y + album_layout->view_height,
             };
         }
         const int dy = last_y - gesture.start_y;
         const int dx = last_x - gesture.start_x;
-        if (gesture.along_tracks && (gesture.scrolling || (abs(dy) >= 5 && abs(dy) > abs(dx)))) {
+        if (gesture.held || menu_deadline) {
+            return;
+        }
+        if (abs(dx) >= 15 || abs(dy) >= 15) {
+            gesture.started = esp_timer_get_time();
+        }
+        if (!gesture.scrolling && abs(dx) < 15 && abs(dy) < 15 && esp_timer_get_time() - gesture.started >= 800000) {
+            gesture.held = true;
+            show_menu();
+        } else if (gesture.along_tracks && (gesture.scrolling || (abs(dy) >= 5 && abs(dy) > abs(dx)))) {
             gesture.scrolling = true;
             scroll_tracks(gesture.scroll_start_y - dy);
         }
@@ -526,9 +583,13 @@ static void poll_touch(void)
     }
     if (gesture.down) {
         gesture.down = false;
+        if (gesture.held) {
+            return;
+        }
         const int dx = last_x - gesture.start_x;
         const int dy = last_y - gesture.start_y;
-        if (!gesture.scrolling && abs(dx) > 85 && abs(dx) > abs(dy)) {
+        if (!photo_pinned && !menu_deadline &&
+            !gesture.scrolling && abs(dx) > 85 && abs(dx) > abs(dy)) {
             browse_slot(dx < 0 ? 1 : -1);
         } else if (!gesture.scrolling && abs(dx) < 15 && abs(dy) < 15) {
             tap_calendar(gesture.start_x, gesture.start_y);
@@ -545,6 +606,13 @@ static void handle_serial_command(char *command)
         if (result != ESP_OK) {
             ESP_LOGE(tag, "Wi-Fi setup failed: %s", esp_err_to_name(result));
         }
+    } else if (strcmp(command, "cancel") == 0) {
+        wifi_ui_close();
+        present_frame();
+    } else if (strcmp(command, "setup") == 0) {
+        open_wifi_settings();
+    } else if (strcmp(command, "menu") == 0) {
+        show_menu();
     } else if (strcmp(command, "calendar") == 0 || strcmp(command, "photo") == 0) {
         switch_display(strcmp(command, "photo") == 0);
     } else if (photo_pinned && strncmp(command, "time ", 5) != 0) {
@@ -630,6 +698,9 @@ void app_main(void)
         esp_err_t err = station_start(settings);
         if (err == ESP_OK) {
             ESP_ERROR_CHECK_WITHOUT_ABORT(photo_server_start());
+            if (!station_view()->configured) {
+                open_wifi_settings();
+            }
         } else {
             ESP_LOGE(tag, "Wi-Fi unavailable: %s", esp_err_to_name(err));
         }
@@ -640,6 +711,12 @@ void app_main(void)
         poll_serial();
         poll_touch();
         station_poll();
+        if (wifi_ui_refresh(esp_timer_get_time() / 1000)) {
+            present_frame();
+        } else if (menu_deadline && esp_timer_get_time() >= menu_deadline) {
+            menu_deadline = 0;
+            present_frame();
+        }
         const int64_t latest_slot = current_calendar_slot();
         if (latest_slot != observed_slot) {
             observed_slot = latest_slot;

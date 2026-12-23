@@ -191,6 +191,39 @@ def render_album(page, assets, day, palette):
     return f"{{{cover}, {strip}, {metrics['x']}, {metrics['y']}, {metrics['height']}}}"
 
 
+def render_frame_ui(page, assets, regions):
+    page.set_content((Path(__file__).parent / "frame-ui.html").read_text(encoding="utf-8"))
+    page.evaluate("document.fonts.ready")
+    images = {}
+    for mode in ("calendar", "photo", "empty"):
+        page.evaluate("mode => render(mode)", mode)
+        panel = page.locator(".menu")
+        height = int(panel.bounding_box()["height"])
+        images[mode] = assets.add_jpeg(panel.screenshot(), SCREEN[0], height)
+        controls = {"calendar": ".calendar", "photo": ".photo", "wifi": ".setup"}
+        for name, selector in controls.items():
+            box = panel.locator(selector).bounding_box()
+            left = round(box["x"])
+            top = round(box["y"] - panel.bounding_box()["y"]) + SCREEN[1] - height
+            bounds = [left, top, left + round(box["width"]), top + round(box["height"])]
+            assert regions.setdefault("ui_" + name + "_region", bounds) == bounds
+    return images
+
+
+def wifi_glyphs(assets):
+    # SSIDs are unknown at build time. Keep fixed-width CJK masks in the mapped artwork partition.
+    path = os.environ.get("CALENDAR_CJK_FONT")
+    font = ImageFont.truetype(path or "/System/Library/Fonts/STHeiti Medium.ttc", 20, index=0 if path else 1)
+    offset = len(assets.content)
+    levels = bytes(i >> 6 for i in range(256))
+    for code in range(0x4e00, 0xa000):
+        mask = Image.new("L", (20, 20))
+        ImageDraw.Draw(mask).text((10, 9), chr(code), anchor="mm", font=font, fill=255)
+        pixels = iter(mask.tobytes().translate(levels))
+        assets.content.extend((a << 6) | (b << 4) | (c << 2) | d for a, b, c, d in zip(*[pixels] * 4))
+    return offset
+
+
 def font_masks(assets, values, path, points, index):
     font = ImageFont.truetype(path, points, index=index)
     glyphs = []
@@ -250,16 +283,21 @@ def main():
             for palette in PALETTES:
                 albums.append(render_album(page, assets, day, palette))
             print(f"Rendered album {day + 1}/{len(catalog['albums'])} with {len(PALETTES)} palettes", flush=True)
+        ui = render_frame_ui(page, assets, regions)
         chrome.close()
 
     date_font = os.environ.get("CALENDAR_DIGIT_FONT", str(MAC_AVENIR if MAC_AVENIR.is_file() else MAC_FONTS / "Georgia.ttf"))
     date_font_index = 5 if Path(date_font) == MAC_AVENIR else 0
     digits = font_masks(assets, (str(day) for day in range(1, 32)), date_font, 73, date_font_index)
     months = font_masks(assets, "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), date_font, 25, date_font_index)
+    glyph_offset = wifi_glyphs(assets)
+    if len(assets.content) > 8 * 1024 * 1024:
+        raise ValueError("The artwork and Wi-Fi font exceed the 8 MiB artwork partition.")
     now = datetime.now().astimezone()
     with (MAIN / "calendar_assets.h").open("w") as header:
         header.write(
             "#pragma once\n#include <stdint.h>\n"
+            f"#define WIFI_GLYPH_OFFSET {glyph_offset}\n"
             "typedef struct { uint32_t offset, bytes; uint16_t width, height; } image_asset_t;\n"
             "typedef struct { image_asset_t plate, tracks; uint16_t x, y, view_height; } album_asset_t;\n"
             "typedef struct { uint16_t left, top, right, bottom; } touch_region_t;\n"
@@ -271,6 +309,8 @@ def main():
         for name, (left, top, right, bottom) in regions.items():
             assert 0 <= left < right <= SCREEN[0] and 0 <= top < bottom <= SCREEN[1], name
             header.write(f"static const touch_region_t {name} = {{{left}, {top}, {right}, {bottom}}};\n")
+        for name, image in ui.items():
+            header.write(f"static const image_asset_t ui_{name} = {image};\n")
         write_table(header, "calendar_films", "image_asset_t", films)
         write_table(header, "calendar_albums", "album_asset_t", albums)
         write_table(header, "calendar_lineup", "lineup_entry_t", [f"{{{film}, {album}}}" for film, album in lineup])

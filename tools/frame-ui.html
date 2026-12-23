@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#f6f2e9; color:#212e2a; font:18px/1.5 -apple-system, "PingFang SC", sans-serif }
+.menu { width:800px; height:96px; display:flex; padding:12px 28px; gap:8px; background:#172924; color:#f5f1e6 }
+.menu div { flex:1; border-radius:10px; display:flex; align-items:center; justify-content:center; gap:13px; font-size:23px; font-weight:560 }
+svg { width:30px; height:30px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
+[data-mode=calendar] .calendar, [data-mode=empty] .calendar, [data-mode=photo] .photo {background:#f6f2e9;color:#17362c}
+[data-mode=empty] .photo {color:#a8b4ad}
+</style>
+<nav class="menu">
+  <div class="calendar"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18 M7 3v4 M17 3v4 M8 15h3"/></svg>日历</div>
+  <div class="photo"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><circle cx="8" cy="9" r="2"/><path d="M2 18l5-4 4 3 6-7 5 6"/></svg><span>照片</span></div>
+  <div class="setup"><svg viewBox="0 0 24 24"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6.5 6.5 0 0 1 8 0"/><circle cx="12" cy="20" r="1"/></svg>Wi-Fi 设置</div>
+</nav>
+<script>
+function render(mode) {
+  document.querySelector('.menu').dataset.mode = mode;
+  document.querySelector('.photo span').textContent = mode === 'empty' ? '尚无照片' : '照片';
+}
+render('calendar');
+</script>
