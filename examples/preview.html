@@ -1,7 +1,6 @@
 <section id="desk-calendar-samples" lang="zh-CN" aria-label="桌面日历样卡">
   <div class="desk-switches">
     <div class="desk-modes" role="group" aria-label="卡片类型">
-      <button type="button" class="desk-cycle" aria-label="切换专辑背景">暖白</button>
       <button type="button" data-mode="films" aria-pressed="false">电影</button>
       <button type="button" data-mode="albums" aria-pressed="true">专辑</button>
     </div>
@@ -14,7 +13,7 @@
     </div>
   </div>
   <div class="desk-mat">
-    <article class="desk-screen" data-palette="ivory" aria-label="桌面屏幕">
+    <article class="desk-screen" aria-label="桌面屏幕">
       <div class="desk-film" hidden>
         <div class="desk-film-cols">
           <div class="desk-film-feature">
@@ -57,15 +56,6 @@
       </div>
     </article>
   </div>
-  <div class="desk-palettes" role="group" aria-label="专辑背景">
-    <span class="desk-palette-label" aria-hidden="true">背景</span>
-    <button type="button" class="desk-palette-button" data-palette="ivory" aria-pressed="true"><span class="desk-swatch" aria-hidden="true"></span>暖白</button>
-    <button type="button" class="desk-palette-button" data-palette="blue" aria-pressed="false"><span class="desk-swatch" aria-hidden="true"></span>灰蓝</button>
-    <button type="button" class="desk-palette-button" data-palette="ink" aria-pressed="false"><span class="desk-swatch" aria-hidden="true"></span>墨灰</button>
-    <button type="button" class="desk-palette-button" data-palette="speckles" aria-pressed="false"><span class="desk-swatch" aria-hidden="true"></span>细斑点</button>
-    <button type="button" class="desk-palette-button" data-palette="clouds" aria-pressed="false"><span class="desk-swatch" aria-hidden="true"></span>薄云</button>
-    <button type="button" class="desk-palette-button" data-palette="sea" aria-pressed="false"><span class="desk-swatch" aria-hidden="true"></span>远海</button>
-  </div>
   <div class="desk-provenance">
     <span class="desk-reason" aria-live="polite"></span>
     <div class="desk-source-links">
@@ -91,52 +81,6 @@
     color: var(--desk-ink);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
   }
-  #desk-calendar-samples [data-palette="ivory"] {
-    --record-bg: #f4efe6;
-    --record-ink: #2e2923;
-    --record-mut: #605448;
-    --record-rule: #ccbfaf;
-  }
-  #desk-calendar-samples [data-palette="blue"] {
-    --record-bg: #dce6ee;
-    --record-ink: #253448;
-    --record-mut: #43566b;
-    --record-rule: #aabac9;
-  }
-  #desk-calendar-samples [data-palette="ink"] {
-    --record-bg: #25292d;
-    --record-ink: #f2eee5;
-    --record-mut: #bfc7c8;
-    --record-rule: #566164;
-  }
-  #desk-calendar-samples [data-palette="speckles"] {
-    --record-bg: #e9eee7;
-    --record-ink: #2b352e;
-    --record-mut: #496053;
-    --record-rule: #b1bfb1;
-    --record-detail: radial-gradient(circle, rgb(107 132 114 / .42) 0 .65px, transparent .88px) 0 0 / 17px 17px;
-  }
-  #desk-calendar-samples [data-palette="clouds"] {
-    --record-bg: #e4edf3;
-    --record-ink: #28384b;
-    --record-mut: #466076;
-    --record-rule: #aebfce;
-    --record-detail:
-      radial-gradient(ellipse 24% 14% at 8% 27%, rgb(255 255 250 / .9) 5%, transparent 78%),
-      radial-gradient(ellipse 30% 16% at 25% 20%, rgb(255 255 250 / .95) 0, transparent 77%),
-      radial-gradient(ellipse 28% 13% at 37% 31%, rgb(255 255 250 / .64) 4%, transparent 76%),
-      radial-gradient(ellipse 42% 12% at 19% 83%, rgb(255 255 250 / .56) 4%, transparent 80%),
-      linear-gradient(150deg, #cbdfe9 0%, #e6eff3 76%);
-  }
-  #desk-calendar-samples [data-palette="sea"] {
-    --record-bg: #e9eeea;
-    --record-ink: #233933;
-    --record-mut: #3d5a51;
-    --record-rule: #acbfb7;
-    --record-detail:
-      linear-gradient(180deg, transparent 61.1%, rgb(104 145 146 / .38) 61.3% 61.5%, transparent 61.8%),
-      linear-gradient(180deg, transparent 61.5%, #d0e1dc 61.8%, #c1d9d5 100%);
-  }
   #desk-calendar-samples *, #desk-calendar-samples *::before { box-sizing: border-box; }
   #desk-calendar-samples [hidden] { display: none; }
   #desk-calendar-samples h2, #desk-calendar-samples p, #desk-calendar-samples ol { margin: 0; }
@@ -145,7 +89,6 @@
     width: min(100%, 826px); margin-inline: auto;
   }
   #desk-calendar-samples .desk-switches { padding: 0 8px 10px; }
-  #desk-calendar-samples .desk-switches .desk-cycle { display: none; }
   #desk-calendar-samples .desk-days { margin-left: auto; }
   #desk-calendar-samples .desk-modes, #desk-calendar-samples .desk-days { display: flex; gap: 3px; }
   #desk-calendar-samples button {
@@ -154,18 +97,11 @@
   }
   #desk-calendar-samples button[aria-pressed="true"] { background: var(--desk-selected); border-color: var(--desk-rule); font-weight: 650; }
   #desk-calendar-samples .desk-mat { padding: clamp(5px, 1.6vw, 13px); border-radius: 12px; }
-  #desk-calendar-samples .desk-palettes {
-    display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
-    width: min(100%, 826px); margin-inline: auto; padding: 0 8px 4px;
-  }
-  #desk-calendar-samples .desk-palette-label { margin-right: 5px; color: var(--desk-mut); font-size: .8rem; }
-  #desk-calendar-samples .desk-palette-button { display: inline-flex; align-items: center; gap: 6px; }
-  #desk-calendar-samples .desk-swatch {
-    width: 18px; height: 18px; display: inline-block; flex: none; border-radius: 4px;
-    border: 1px solid var(--record-rule); background: var(--record-detail, none), var(--record-bg);
-  }
-  #desk-calendar-samples [data-palette="speckles"] .desk-swatch { background-size: 5px 5px, auto; }
   #desk-calendar-samples .desk-screen {
+    --record-bg: #25292d;
+    --record-ink: #f2eee5;
+    --record-mut: #bfc7c8;
+    --record-rule: #566164;
     --track-height: 3.25cqw;
     position: relative; width: min(100%, 800px); aspect-ratio: 5 / 3; margin-inline: auto;
     container-type: inline-size; user-select: none; touch-action: pan-y pinch-zoom;
@@ -196,11 +132,6 @@
   #desk-calendar-samples .desk-note-type { color: var(--desk-spine); margin-bottom: 1.15cqw; }
   #desk-calendar-samples .desk-film-prose { font-size: 2.65cqw; font-weight: 450; line-height: 1.58; text-wrap: pretty; }
   #desk-calendar-samples .desk-album { padding: 2cqw; background: var(--record-bg); color: var(--record-ink); }
-  #desk-calendar-samples .desk-album::before {
-    content: ""; position: absolute; inset: 0; pointer-events: none;
-    background: var(--record-detail, none);
-    mask-image: linear-gradient(90deg, #000 0% 48%, transparent 66%);
-  }
   #desk-calendar-samples .desk-album-cols {
     position: relative; grid-template-columns: 56cqw minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) calc(5 * var(--track-height)) 5.25cqw; gap: 1.5cqw 2cqw;
@@ -233,7 +164,7 @@
     height: 100%; object-fit: cover; object-position: center top; border-radius: .5cqw;
   }
   #desk-calendar-samples .desk-album .desk-modes {
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1cqw;
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 1cqw;
   }
   #desk-calendar-samples .desk-album .desk-modes button {
     padding: 0; min-width: 0; min-height: 0; font-size: 1.9cqw; font-weight: 600;
@@ -274,7 +205,6 @@
   const films = find('.desk-film');
   const albums = find('.desk-album');
   const screen = find('.desk-screen');
-  const palettes = find('.desk-palettes');
   const still = find('.desk-still');
   const cover = find('.desk-cover');
   const portraits = root.querySelectorAll('.desk-photo-grid img');
@@ -284,10 +214,8 @@
   const photoSources = find('.desk-photo-sources');
   const photoLinks = find('.desk-photo-links');
   const modes = find('.desk-modes');
-  const cycle = find('.desk-cycle');
   const modeButtons = root.querySelectorAll('[data-mode]');
   const dayButtons = root.querySelectorAll('[data-day]');
-  const paletteButtons = palettes.querySelectorAll('[data-palette]');
   const weekdays = ['星期日', '星期一', '星期二', '星期三', '星期四'];
   let mode = 'albums';
   let day = 0;
@@ -314,7 +242,6 @@
     const entry = samples[mode][day];
     films.hidden = !movieMode;
     albums.hidden = movieMode;
-    palettes.hidden = movieMode;
     if (movieMode && albums.contains(modes)) find('.desk-switches').prepend(modes);
     if (!movieMode && !albums.contains(modes)) find('.desk-album-cols').append(modes);
 
@@ -370,15 +297,6 @@
     day = Number(button.dataset.day);
     render();
   }));
-  paletteButtons.forEach((button) => button.addEventListener('click', () => {
-    screen.dataset.palette = button.dataset.palette;
-    cycle.textContent = button.textContent.trim();
-    paletteButtons.forEach((option) => option.setAttribute('aria-pressed', String(option === button)));
-  }));
-  cycle.addEventListener('click', () => {
-    const current = [...paletteButtons].findIndex(button => button.dataset.palette === screen.dataset.palette);
-    paletteButtons[(current + 1) % paletteButtons.length].click();
-  });
 
   let start;
   let dragged = false;

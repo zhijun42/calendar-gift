@@ -52,18 +52,19 @@ def read_pack(folder, row):
         raise ValueError(f"SHA-256 mismatch: {path}")
     identity = uuid.UUID(row["id"])
     head = struct.unpack_from("<4sHHI16sIii64sI", data)
-    if head[:6] != (b"LCDP", 1, 1024, len(data), identity.bytes, row["revision"]) or not head[5]:
+    stride = {1: 14, 2: 4}.get(head[1])
+    if not stride or head[0] != b"LCDP" or head[2:6] != (1024, len(data), identity.bytes, row["revision"]) or not head[5]:
         raise ValueError(f"LCDP header mismatch: {path}")
     if abs(head[6]) > 90000000 or abs(head[7]) > 180000000 or head[9] > 1 or head[8][-1]:
         raise ValueError(f"Invalid location: {path}")
     head[8].split(b"\0")[0].decode("utf-8")
     cursor = 1024
-    for i in range(28):
+    for i in range(2 * stride):
         offset, size, crc, w, h, x, y, view, reserved = struct.unpack_from("<III6H", data, 108 + i * 24)
         cursor += size
         if offset != cursor - size or reserved or cursor > len(data) or size > 512 * 1024:
             raise ValueError(f"Invalid segment {i} in {name}")
-        if i % 14 >= 3 and i % 2:
+        if i % stride >= 3 and i % 2:
             if not (w and 0 < view <= h and x + w <= 800 and y + view <= 480 and w * h <= 304 * 494):
                 raise ValueError(f"Invalid track layout {i} in {name}")
         elif (w, h, x, y, view) != (800, 480, 0, 0, 0):

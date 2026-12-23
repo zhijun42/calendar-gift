@@ -20,7 +20,6 @@ MAC_AVENIR = MAC_FONTS.parent / "Avenir Next.ttc"
 SCREEN = (800, 480)
 MAP_SIDE = 86
 MAP_MARGIN = 16
-PALETTES = ("ivory", "blue", "ink", "speckles", "clouds", "sea")
 
 FIRMWARE_STYLE = """
 #desk-calendar-samples {width:800px}
@@ -28,9 +27,6 @@ FIRMWARE_STYLE = """
 #desk-calendar-samples .desk-screen {margin:0; width:800px; height:480px}
 #desk-calendar-samples .desk-film, #desk-calendar-samples .desk-album {
   border:0; border-radius:0; box-shadow:none;
-}
-#desk-calendar-samples .desk-album::before {
-  mask-image:linear-gradient(90deg,#000 0% 56%,transparent 60%);
 }
 #desk-calendar-samples .desk-tracks {scrollbar-width:none}
 """
@@ -68,8 +64,10 @@ def film_presentation(film, index, settings):
     }
 
 
-def jpeg_bytes(png, dimensions):
+def jpeg_bytes(png, dimensions, crop=None):
     with Image.open(BytesIO(png)) as image:
+        if crop:
+            image = image.crop(crop)
         assert image.size == dimensions, (image.size, dimensions)
         result = BytesIO()
         image.convert("RGB").save(result, "JPEG", quality=88, subsampling=0, optimize=True)
@@ -85,8 +83,8 @@ class AssetPack:
         self.content.extend(data)
         return f"{{{offset}, {len(data)}, {width}, {height}}}"
 
-    def add_jpeg(self, png, width, height):
-        return self.add(jpeg_bytes(png, (width, height)), width, height)
+    def add_jpeg(self, png, width, height, crop=None):
+        return self.add(jpeg_bytes(png, (width, height), crop), width, height)
 
 
 def album_touch_regions(page, has_somewhere):
@@ -98,7 +96,6 @@ def album_touch_regions(page, has_somewhere):
             button.textContent = '世界';
             button.className = 'somewhere';
             controls.append(button);
-            controls.style.gridTemplateColumns = 'repeat(4, minmax(0, 1fr))';
           }
           const origin = screen.getBoundingClientRect();
           function bounds(selector) {
@@ -108,7 +105,7 @@ def album_touch_regions(page, has_somewhere):
           }
           const regions = {
             album_cover: bounds('.desk-cover-art'),
-            palette_button: bounds('.desk-cycle'),
+            album_nav: bounds('.desk-modes'),
             film_button: bounds('[data-mode="films"]')
           };
           if (hasSomewhere) regions.somewhere_button = bounds('.somewhere');
@@ -163,9 +160,18 @@ def render_film(page, assets, day, presentation):
     return assets.add_jpeg(blob, *SCREEN)
 
 
-def render_album(page, assets, day, palette):
+def render_album_nav(page, assets, regions):
+    # LCDP v1 embeds the old controls. Align the replacement to the same JPEG blocks as the full page.
+    left, top, right, bottom = regions["album_nav"]
+    left, top = left // 8 * 8, top // 8 * 8
+    right, bottom = (right + 7) // 8 * 8, (bottom + 7) // 8 * 8
+    regions["album_nav"] = [left, top, right, bottom]
+    screen = page.locator(".desk-screen").screenshot()
+    return assets.add_jpeg(screen, right - left, bottom - top, crop=regions["album_nav"])
+
+
+def render_album(page, assets, day):
     page.locator('[data-day="%d"]' % day).click()
-    page.locator(f'button[data-palette="{palette}"]').click()
     await_images(page)
     metrics = page.evaluate(
         """() => {
@@ -346,10 +352,11 @@ def main():
         await_images(page)
         regions = album_touch_regions(page, bool(somewhere))
         for day in range(len(catalog["albums"])):
-            for palette in PALETTES:
-                albums.append(render_album(page, assets, day, palette))
-            print(f"Rendered album {day + 1}/{len(catalog['albums'])} with {len(PALETTES)} palettes", flush=True)
+            albums.append(render_album(page, assets, day))
+            print(f"Rendered album {day + 1}/{len(catalog['albums'])}", flush=True)
+        nav = render_album_nav(page, assets, regions)
         ui = render_frame_ui(page, assets, regions)
+        ui["album_nav"] = nav
         chrome.close()
 
     date_font = os.environ.get("CALENDAR_DIGIT_FONT", str(MAC_AVENIR if MAC_AVENIR.is_file() else MAC_FONTS / "Georgia.ttf"))
@@ -372,7 +379,7 @@ def main():
             "typedef struct { image_asset_t plate, tracks; uint16_t x, y, view_height; } album_asset_t;\n"
             "typedef struct { uint16_t left, top, right, bottom; } touch_region_t;\n"
             "typedef struct { unsigned film, album; } lineup_entry_t;\n"
-            f"enum {{ calendar_lineup_count = {len(lineup)}, calendar_palette_count = {len(PALETTES)} }};\n"
+            f"enum {{ calendar_lineup_count = {len(lineup)} }};\n"
             f"#define CALENDAR_BUILD_EPOCH INT64_C({int(now.timestamp())})\n"
             f"#define CALENDAR_UTC_OFFSET_SECONDS {int(now.utcoffset().total_seconds())}\n"
         )

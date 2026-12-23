@@ -18,6 +18,7 @@ typedef struct {
     uint8_t *jpeg;
     image_asset_t plate;
     album_asset_t album;
+    bool legacy_nav;
     somewhere_place_t place;
     char label[64];
 } pack_page_t;

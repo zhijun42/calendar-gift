@@ -24,7 +24,7 @@
 
 ## 复测
 
-先完成根目录 README 的日历素材构建，确认生成的 `main/calendar_assets.h` 和 `main/calendar_assets.bin` 包含 Somewhere。使用 ESP-IDF 环境，在仓库根目录执行。
+先完成根目录 README 的日历素材构建，确认生成的 `main/calendar_assets.h` 和 `main/calendar_assets.bin` 包含 Somewhere。新版专辑固定使用墨灰。若从旧版升级，请同步烧录应用和新版内置素材，旧卡上的 Pack 可以继续使用。使用 ESP-IDF 环境，在仓库根目录执行。
 
 ```sh
 .venv/bin/python tools/build_packs.py
@@ -53,4 +53,5 @@ idf.py -B build-packs/firmware -D SDKCONFIG="$PWD/build-packs/firmware/sdkconfig
 
 - 试验用清单在 `build-packs/content/catalog.json`。第三阶段起，打包工具将稳定 UUID 保存在源素材目录的 `pack-ids.local.json`，内容变化时递增修订号。首次迁移时请使用未改动的原素材和旧清单。使用其他素材目录时，给 `tools/build_packs.py` 指定与渲染器相同来源的 `--cards /路径/cards.json`。
 - 测试固件用构建时的校验信息限定允许加载的文件，沿用原展示顺序以便与 Flash 逐页对照。随机选组、展示历史、Wi-Fi 传输及完整清单的原子切换留给后续阶段。
-- Pack v1 使用小端定长字段。前 1,024 字节包含魔数、格式版本、总长、UUID、修订号、经纬度、可选 UTF-8 地名及 28 项图片索引。每个时段依次存电影、Somewhere、六对专辑底图和曲目图。索引记录偏移、长度、CRC32、尺寸和曲目可视区域，后接原始 JPEG。
+- Pack v2 使用小端定长字段。前 1,024 字节包含魔数、格式版本、总长、UUID、修订号、经纬度、可选 UTF-8 地名及 8 项图片索引。每个时段依次存电影、Somewhere、墨灰专辑底图和曲目图。索引记录偏移、长度、CRC32、尺寸和曲目可视区域，后接原始 JPEG。
+- 上方实测使用的 v1 包保留原有的 28 项索引。新版固件读取每个时段的第 7、8 段作为专辑底图和曲目图，并覆盖底图里的旧导航。旧固件不能播放 v2 包。

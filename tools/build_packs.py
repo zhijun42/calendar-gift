@@ -44,8 +44,8 @@ def read_assets(header):
         albums.append((plate, (*tracks, *map(int, layout.groups()))))
     slots = [tuple(json.loads(row.rstrip(",").replace("{", "[").replace("}", "]")))
              for row in rows(header, "calendar_lineup")]
-    if "calendar_palette_count = 6 " not in header or len(albums) % 6 or not slots:
-        raise ValueError("Expected six album backgrounds and a nonempty lineup")
+    if "ui_album_nav =" not in header or not albums or not slots:
+        raise ValueError("Rebuild single-theme album artwork with tools/build_assets.py first")
     for index, row in enumerate(rows(header, "somewhere_days")):
         place = None
         if "NULL" not in row:
@@ -56,15 +56,13 @@ def read_assets(header):
         entries = []
         for period, scene in enumerate(refs(row, 2)):
             film, album = slots[(2 * index + period) % len(slots)]
-            entries.extend([films[film], scene])
-            for palette in range(6):
-                entries.extend(albums[6 * album + palette])
+            entries.extend([films[film], scene, *albums[album]])
         yield place, entries
 
 
 def make_pack(data, place, entries, identity, revision):
-    if len(entries) != 28:
-        raise ValueError("Expected 28 JPEG segments")
+    if len(entries) != 8:
+        raise ValueError("Expected four JPEG segments per period")
     lat, lon, name = place or (0, 0, "")
     label = name.encode("utf-8")
     if len(label) >= 64 or b"\0" in label or not (-90 <= lat <= 90 and -180 <= lon <= 180):
@@ -87,7 +85,7 @@ def make_pack(data, place, entries, identity, revision):
         IMAGE.pack_into(result, PREFIX.size + i * IMAGE.size, len(result), length, zlib.crc32(blob),
                         w, h, *(geometry or [0, 0, 0]), 0)
         result.extend(blob)
-    PREFIX.pack_into(result, 0, b"LCDP", 1, HEADER_BYTES, len(result), identity.bytes, revision,
+    PREFIX.pack_into(result, 0, b"LCDP", 2, HEADER_BYTES, len(result), identity.bytes, revision,
                      round(lat * 1e6), round(lon * 1e6), label, int(place is not None))
     return result
 
@@ -134,7 +132,7 @@ def build(source, out, cards):
         prefix = ",".join(map(str, pack[:HEADER_BYTES]))
         digest_bytes = ",".join(map(str, bytes.fromhex(digest)))
         seeds.append(f'    {{"{name}", {{{digest_bytes}}}, {{{offsets}}}, {{{prefix}}}}},')
-        print(f"{index + 1}: {name} {len(pack):,} bytes, 28 JPEGs, ID {identity}, revision {revision}")
+        print(f"{index + 1}: {name} {len(pack):,} bytes, {len(entries)} JPEGs, ID {identity}, revision {revision}")
     if not catalog or len({row["id"] for row in catalog}) != len(catalog):
         raise ValueError("Expected unique Pack IDs")
     temporary = registry_file.with_suffix(".tmp")

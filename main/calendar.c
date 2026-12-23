@@ -110,7 +110,6 @@ typedef enum {
 typedef struct {
     int64_t slot;
     calendar_page_t page;
-    unsigned palette;
 #ifdef CALENDAR_PACK_TEST
     unsigned number;
 #endif
@@ -139,7 +138,6 @@ static int preferred_step = 1;
 static bool cache_unavailable;
 
 static calendar_page_t calendar_page = PAGE_FILM;
-static unsigned palette;
 static int browse_slots;
 static int scroll_y;
 static int64_t observed_slot;
@@ -425,10 +423,6 @@ static void initialize_calendar(void)
         if (nvs_get_i64(settings, "epoch", &stored_value) == ESP_OK && stored_value > epoch) {
             epoch = stored_value;
         }
-        if (nvs_get_i64(settings, "palette", &stored_value) == ESP_OK &&
-            stored_value >= 0 && stored_value < calendar_palette_count) {
-            palette = (unsigned)stored_value;
-        }
     } else {
         ESP_LOGW(tag, "Offline settings unavailable: %s", esp_err_to_name(storage));
     }
@@ -558,8 +552,8 @@ static void log_screen(void)
     static const char *const names[] = {[PAGE_FILM] = "film", [PAGE_ALBUM] = "album", [PAGE_SOMEWHERE] = "somewhere"};
 #ifdef CALENDAR_PACK_SYNC
     if (current.pack) {
-        ESP_LOGI(tag, "screen=%s pack=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s",
-                 names[calendar_page], current.pack, palette, slot / 2, scroll_y, displayed_frames,
+        ESP_LOGI(tag, "screen=%s pack=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s",
+                 names[calendar_page], current.pack, slot / 2, scroll_y, displayed_frames,
                  touch ? "ready" : "absent", slot % 2 ? "evening" : "morning");
         return;
     }
@@ -570,9 +564,8 @@ static void log_screen(void)
         card = somewhere_index(current.key);
     }
 #endif
-    ESP_LOGI(tag, "screen=%s card=%u palette=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s film=%u album=%u",
-             names[calendar_page], card,
-             palette, slot / 2, scroll_y, displayed_frames, touch ? "ready" : "absent",
+    ESP_LOGI(tag, "screen=%s card=%u day=%" PRId64 " scroll=%d frames=%u touch=%s period=%s film=%u album=%u",
+             names[calendar_page], card, slot / 2, scroll_y, displayed_frames, touch ? "ready" : "absent",
              slot % 2 ? "evening" : "morning", active_pair.film, active_pair.album);
 }
 
@@ -601,7 +594,7 @@ static bool packs_mounted;
 static bool decode_pack(card_t *card, somewhere_place_t *place, char *label)
 {
     const card_key_t key = card->key;
-    unsigned image = key.page == PAGE_FILM ? 0 : key.page == PAGE_SOMEWHERE ? 1 : 2 + 2 * key.palette;
+    unsigned image = key.page == PAGE_FILM ? 0 : key.page == PAGE_SOMEWHERE ? 1 : 2;
     int64_t start = esp_timer_get_time();
     pack_page_t page = {0};
     if (!pack_sd_read(key.number, key.slot % 2, image, &page)) {
@@ -610,6 +603,14 @@ static bool decode_pack(card_t *card, somewhere_place_t *place, char *label)
     unsigned read_ms = (esp_timer_get_time() - start) / 1000;
     bool ok = decode_jpeg(page.jpeg, page.plate, card->pixels, frame_bytes);
     if (ok && key.page == PAGE_ALBUM) {
+        if (page.legacy_nav) {
+            // V1 cards have four buttons baked in. Borrow the track buffer before loading the songs.
+            decode_image(ui_album_nav, card->tracks, tracks_capacity_bytes);
+            for (unsigned y = 0; y < ui_album_nav.height; y++) {
+                uint16_t *row = card->pixels + (album_nav.top + y) * screen_width + album_nav.left;
+                memcpy(row, card->tracks + y * ui_album_nav.width, ui_album_nav.width * sizeof(*row));
+            }
+        }
         ok = decode_jpeg(page.jpeg + page.plate.bytes, page.album.tracks, card->tracks, tracks_capacity_bytes);
     }
     free(page.jpeg);
@@ -657,7 +658,7 @@ static void render_card(card_t *card)
     if (!from_sd) {
         switch (card->key.page) {
         case PAGE_ALBUM:
-            card->album = calendar_albums[pair.album * calendar_palette_count + card->key.palette];
+            card->album = calendar_albums[pair.album];
             decode_image(card->album.plate, card->pixels, frame_bytes);
             decode_image(card->album.tracks, card->tracks, tracks_capacity_bytes);
             break;
@@ -708,7 +709,7 @@ static void decode_neighbors(void *arg)
 
 static card_key_t key_for(int step)
 {
-    card_key_t key = {.slot = observed_slot + browse_slots + step, .page = calendar_page, .palette = palette};
+    card_key_t key = {.slot = observed_slot + browse_slots + step, .page = calendar_page};
 #ifdef CALENDAR_PACK_POOL
     uint32_t day = key.slot / 2;
     key.number = player_view((int64_t)day - observed_slot / 2, &day);
@@ -727,7 +728,7 @@ static bool matches(const card_t *card, int step)
         return false;
     }
 #endif
-    return card->valid && card->key.slot == key.slot && card->key.page == key.page && card->key.palette == key.palette;
+    return card->valid && card->key.slot == key.slot && card->key.page == key.page;
 }
 
 static card_t *cached(int step)
@@ -933,15 +934,6 @@ static void change_page(calendar_page_t page)
     }
 }
 
-static void cycle_palette(void)
-{
-    if (calendar_page == PAGE_ALBUM) {
-        palette = (palette + 1) % calendar_palette_count;
-        save_setting("palette", palette);
-        open_calendar_card();
-    }
-}
-
 static void scroll_tracks(int target)
 {
     if (!current.album.view_height) {
@@ -985,8 +977,6 @@ static void tap_calendar(int x, int y)
     } else if (contains_point(somewhere_button, x, y)) {
         change_page(PAGE_SOMEWHERE);
 #endif
-    } else if (contains_point(palette_button, x, y)) {
-        cycle_palette();
     }
 }
 
@@ -1251,8 +1241,6 @@ static void handle_serial_command(char *command)
         browse_slot(1);
     } else if (strcmp(command, "previous") == 0) {
         browse_slot(-1);
-    } else if (strcmp(command, "palette") == 0) {
-        cycle_palette();
     } else if (strncmp(command, "time ", 5) == 0) {
         char *end;
         const int64_t epoch = strtoll(command + 5, &end, 10);

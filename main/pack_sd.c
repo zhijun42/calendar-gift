@@ -20,7 +20,12 @@
 #include "pack_player.h"
 #endif
 
-enum { header_bytes = 1024, images_per_period = 14, image_count = 28, chunk = 8192 };
+enum { header_bytes = 1024, v1_images = 14, v1_ink = 6, v2_images = 4, chunk = 8192 };
+
+static unsigned images_per_period(uint16_t format)
+{
+    return format == 1 ? v1_images : format == 2 ? v2_images : 0;
+}
 
 typedef struct {
     uint32_t offset, bytes, crc;
@@ -36,16 +41,16 @@ typedef struct {
     int32_t latitude, longitude;
     char label[64];
     uint32_t has_place;
-    pack_image_t images[image_count];
+    pack_image_t images[2 * v1_images];
     uint8_t padding[244];
 } pack_header_t;
 
-_Static_assert(sizeof(pack_image_t) == 24 && sizeof(pack_header_t) == header_bytes, "LCDP v1 layout");
+_Static_assert(sizeof(pack_image_t) == 24 && sizeof(pack_header_t) == header_bytes, "LCDP header layout");
 
 typedef struct {
     char file[13];
     uint8_t sha256[32];
-    uint32_t offsets[image_count];
+    uint32_t offsets[2 * v1_images];
     uint8_t header[header_bytes];
 } pack_seed_t;
 
@@ -219,7 +224,8 @@ static bool install_one(FIL *file, const pack_seed_t *seed, const uint8_t *artwo
         return false;
     }
     bool ok = write_exact(file, seed->header, header_bytes);
-    for (unsigned i = 0; ok && i < image_count; i++) {
+    unsigned count = 2 * images_per_period(header.format);
+    for (unsigned i = 0; ok && i < count; i++) {
         unsigned offset = seed->offsets[i], bytes = header.images[i].bytes;
         ok = offset <= capacity && bytes <= capacity - offset &&
              write_exact(file, artwork + offset, bytes);
@@ -268,20 +274,21 @@ static image_asset_t descriptor(pack_image_t image)
 
 static bool valid_header(const pack_header_t *h, uint32_t length)
 {
-    if (memcmp(h->magic, "LCDP", 4) || h->format != 1 || h->header_size != sizeof(*h) ||
+    const unsigned stride = images_per_period(h->format);
+    if (memcmp(h->magic, "LCDP", 4) || !stride || h->header_size != sizeof(*h) ||
         h->bytes != length || length < header_bytes || !h->revision || h->has_place > 1 ||
         !memchr(h->label, 0, sizeof(h->label)) || h->latitude < -90000000 || h->latitude > 90000000 ||
         h->longitude < -180000000 || h->longitude > 180000000) {
         return false;
     }
     size_t offset = header_bytes;
-    for (int i = 0; i < image_count; i++) {
+    for (unsigned i = 0; i < 2 * stride; i++) {
         const pack_image_t *image = &h->images[i];
         if (image->offset != offset || image->bytes < 4 || image->bytes > 512 * 1024 ||
             image->bytes > length - offset || image->reserved) {
             return false;
         }
-        if (i % images_per_period >= 3 && (i & 1)) {
+        if (i % stride >= 3 && (i & 1)) {
             if (!image->width || !image->view_height || image->height < image->view_height ||
                 image->x + image->width > 800 || image->y + image->view_height > 480 ||
                 (size_t)image->width * image->height > 304 * 494) {
@@ -295,7 +302,7 @@ static bool valid_header(const pack_header_t *h, uint32_t length)
     return offset == length;
 }
 
-static bool read_page(FIL *file, unsigned record, unsigned index, bool album, pack_page_t *page)
+static bool read_page(FIL *file, unsigned record, bool evening, unsigned image, pack_page_t *page)
 {
     pack_header_t header;
     if (!read_exact(file, &header, sizeof(header)) || !valid_header(&header, f_size(file))) {
@@ -312,6 +319,12 @@ static bool read_page(FIL *file, unsigned record, unsigned index, bool album, pa
         return false;
     }
 #endif
+    const bool album = image == 2;
+    page->legacy_nav = album && header.format == 1;
+    unsigned index = page->legacy_nav ? v1_ink : image;
+    if (evening) {
+        index += images_per_period(header.format);
+    }
     const pack_image_t plate = header.images[index];
     const pack_image_t tracks = album ? header.images[index + 1] : (pack_image_t){0};
     if (plate.offset > header.bytes || plate.bytes > header.bytes - plate.offset ||
@@ -379,7 +392,7 @@ void pack_sd_catalog(pool_item_t *items)
 
 bool pack_sd_read(unsigned number, bool evening, unsigned image, pack_page_t *page)
 {
-    if (!mounted || !number || number > pack_sd_count() || image >= images_per_period || (image >= 2 && image % 2)) {
+    if (!mounted || !number || number > pack_sd_count() || image > 2) {
         return false;
     }
     const unsigned index = number - 1;
@@ -396,8 +409,7 @@ bool pack_sd_read(unsigned number, bool evening, unsigned image, pack_page_t *pa
         xSemaphoreGive(io_lock);
         return false;
     }
-    unsigned entry = (evening ? images_per_period : 0) + image;
-    bool ok = read_page(file, index, entry, image >= 2, page);
+    bool ok = read_page(file, index, evening, image, page);
     if (f_close(file) != FR_OK && ok) {
         free(page->jpeg);
         ok = false;
@@ -453,7 +465,7 @@ static bool verify_upload(const char *path, const pack_entry_t *entry)
     // Never borrow a live LCD or neighbor buffer while the user can still turn pages.
     uint8_t *pixels = ok ? heap_caps_aligned_alloc(16, 800 * 480 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
     ok = ok && pixels;
-    for (int i = 0; ok && i < image_count; ++i) {
+    for (unsigned i = 0; ok && i < 2 * images_per_period(header.format); ++i) {
         const pack_image_t *image = &header.images[i];
         uint8_t *jpeg = heap_caps_aligned_alloc(16, image->bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         for (size_t pos = 0; jpeg && ok && pos < image->bytes; pos += chunk) {
@@ -465,7 +477,7 @@ static bool verify_upload(const char *path, const pack_entry_t *entry)
         ok = ok && jpeg && mbedtls_sha256_update(&sha, jpeg, image->bytes) == 0 && validate_image(image, jpeg, pixels);
         free(jpeg);
         if (!ok) {
-            ESP_LOGE(tag, "Upload validation failed at image %d", i);
+            ESP_LOGE(tag, "Upload validation failed at image %u", i);
         }
         vTaskDelay(1);
     }
