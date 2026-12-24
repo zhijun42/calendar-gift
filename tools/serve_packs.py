@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import subprocess
 import time
 
 from cryptography.exceptions import InvalidSignature
@@ -45,21 +46,68 @@ def global_ipv6(value):
     return str(address)
 
 
-def configure(address, directory=MAC, keys=KEYS, *, ipv6=False):
-    address = global_ipv6(address) if ipv6 else lan_address(address)
+def publisher_name(value):
+    host = value.lower().removesuffix(".")
+    labels = host.split(".")
+    if (len(host) > 253 or len(labels) < 2 or not labels[-1].isalpha()
+            or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)):
+        raise ValueError("Use a DNS hostname without a scheme, path, address literal or port")
+    return host
+
+
+def mac_addresses():
+    route = subprocess.check_output(["/sbin/route", "-n", "get", "-inet6", "default"], text=True)
+    match = re.search(r"interface:\s+(en[0-9]+)\s*$", route, re.MULTILINE)
+    if not match:
+        raise ValueError("No native Mac network interface on the default IPv6 route")
+    lines = subprocess.check_output(["/sbin/ifconfig", match[1]], text=True).splitlines()
+    addresses = {}
+    for line in lines:
+        fields = line.split()
+        if fields[:1] != ["inet6"] or {"deprecated", "tentative", "duplicated", "detached"}.intersection(fields):
+            continue
+        try:
+            ip = global_ipv6(fields[1])
+        except ValueError:
+            continue
+        addresses[ip] = "temporary" if "temporary" in fields else "stable"
+    return addresses
+
+
+def select_mac_ipv6(bind=None):
+    addresses = mac_addresses()
+    if bind is not None:
+        address = global_ipv6(bind)
+        if address not in addresses:
+            raise ValueError("Requested IPv6 address is not active on the Mac")
+        return address
+    stable = [addr for addr, kind in addresses.items() if kind == "stable"]
+    if len(stable) != 1:
+        raise ValueError("Expected one stable global IPv6 address on the active Mac interface")
+    return stable[0]
+
+
+def configure(address, directory=MAC, keys=KEYS, *, ipv6=False, dns=False):
+    if dns:
+        address = publisher_name(address)
+    else:
+        address = global_ipv6(address) if ipv6 else lan_address(address)
     signer = SignedCatalog(keys)
     if not directory.exists():
         make_pair(directory, mac_server=True)
     for name in ("mac_ca", "mac_server", "mac_server_key", "pull_client", "pull_client_key"):
         if not (directory / (name + ".pem")).is_file():
             raise ValueError("Incomplete Mac pairing directory")
-    host = f"[{address}]" if ipv6 else address
-    (directory / ("mac_ipv6.h" if ipv6 else "mac_config.h")).write_text(
-        '#pragma once\n#define CLOUD_ORIGIN "https://' + host + ':' + str(PORT) + '"\n'
+    host = f"[{address}]" if ipv6 and not dns else address
+    header = "mac_dns.h" if dns else "mac_ipv6.h" if ipv6 else "mac_config.h"
+    endpoint = "hostname.txt" if dns else "address6.txt" if ipv6 else "address.txt"
+    (directory / header).write_text(
+        '#pragma once\n' + (f'#define CALENDAR_MAC_HOST "{host}"\n' if dns else '') +
+        '#define CLOUD_ORIGIN "https://' + host + ':' + str(PORT) + '"\n'
         'static const unsigned char cloud_target[16] = {' + ",".join(map(str, signer.target)) + '};\n'
     )
-    (directory / ("address6.txt" if ipv6 else "address.txt")).write_text(address + "\n")
-    print(f"Mac endpoint {'IPv6' if ipv6 else address}:{PORT} prepared. Keep {directory.name} private.")
+    (directory / endpoint).write_text(address + "\n")
+    print(f"Mac endpoint {'DNS' if dns else 'IPv6' if ipv6 else address}:{PORT} prepared. Keep {directory.name} private.")
 
 
 def release(packs, directory=MAC, keys=KEYS):
@@ -203,14 +251,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--setup", action="store_true", help="Prepare Mac-only credentials and firmware settings")
     parser.add_argument("--peer", help="Calendar address, required in IPv6 verification mode")
-    parser.add_argument("--verify-ipv6", metavar="MAC_IPV6", help="Verify the previous release over IPv6 without installing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify-ipv6", metavar="MAC_IPV6", help="Verify the previous release over IPv6 without installing")
+    mode.add_argument("--verify-host", metavar="HOSTNAME", help="Verify over IPv6 using a stable DNS name")
     parser.add_argument("--dir", type=Path, default=ROOT / "content.local/packages")
     parser.add_argument("--only", type=int, nargs="+", help="One-based positions in catalog.json")
     parser.add_argument("--timeout", type=int, default=300, help="Seconds to wait for a confirmed installation")
     args = parser.parse_args()
     if args.setup == bool(args.only) or args.timeout < 1:
         parser.error("Choose --setup or --only and a positive timeout")
-    if args.verify_ipv6:
+    if args.verify_host:
+        host = publisher_name(args.verify_host)
+        if args.setup:
+            return configure(host, dns=True)
+        if not args.peer or (MAC / "hostname.txt").read_text().strip() != host:
+            parser.error("Use the configured hostname and specify --peer")
+        address, peer = select_mac_ipv6(), global_ipv6(args.peer)
+        server_type = IPv6VerificationServer
+    elif args.verify_ipv6:
         if not args.setup and not args.peer:
             parser.error("IPv6 verification requires --peer")
         address = global_ipv6(args.verify_ipv6)
@@ -222,11 +280,11 @@ def main():
         server_type, address_file = PackServer, "address.txt"
     if args.setup:
         return configure(address, ipv6=bool(args.verify_ipv6))
-    if address != (MAC / address_file).read_text().strip():
+    if not args.verify_host and address != (MAC / address_file).read_text().strip():
         raise ValueError("Mac address changed. Rerun --setup and rebuild the Mac pull firmware.")
     packs = selected(args.dir, args.only)
     with server_type((address, PORT), peer, packs) as server:
-        print(f"Ready {'IPv6' if args.verify_ipv6 else address}:{PORT} mTLS peer={server.peer_label} "
+        print(f"Ready {'IPv6' if args.verify_ipv6 or args.verify_host else address}:{PORT} mTLS peer={server.peer_label} "
               f"release={server.version} packs={len(packs)}", flush=True)
         end = time.monotonic() + args.timeout
         while not server.confirmed:
@@ -239,5 +297,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, RuntimeError, InvalidSignature) as error:
+    except (OSError, ValueError, RuntimeError, InvalidSignature, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Mac service not confirmed: {error}") from None

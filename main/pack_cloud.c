@@ -2,7 +2,10 @@
 
 #include <stdlib.h>
 #include <string.h>
-#ifdef CALENDAR_MAC_IPV6_TEST
+#ifdef CALENDAR_MAC_DNS_TEST
+#include "mac_dns.h"
+#include "lwip/netdb.h"
+#elif defined(CALENDAR_MAC_IPV6_TEST)
 #include "mac_ipv6.h"
 #else
 #include "mac_config.h"
@@ -334,8 +337,35 @@ static bool acknowledge(void)
     return true;
 }
 
+#ifdef CALENDAR_MAC_DNS_TEST
+static bool resolve_mac(void)
+{
+    struct addrinfo hints = {.ai_family = AF_INET6, .ai_socktype = SOCK_STREAM};
+    struct addrinfo *answer = NULL;
+    int code = getaddrinfo(CALENDAR_MAC_HOST, NULL, &hints, &answer);
+    if (code || !answer) {
+        ESP_LOGW(tag, "No AAAA address, resolver code=%d", code);
+        return false;
+    }
+    // Correlate DNS changes with the server log without printing the public address.
+    const struct sockaddr_in6 *addr = (const struct sockaddr_in6 *)answer->ai_addr;
+    uint8_t digest[32];
+    bool ok = mbedtls_sha256((const uint8_t *)&addr->sin6_addr, 16, digest, 0) == 0;
+    if (ok) {
+        ESP_LOGI(tag, "AAAA fingerprint=%02x%02x%02x%02x", digest[0], digest[1], digest[2], digest[3]);
+    }
+    freeaddrinfo(answer);
+    return ok;
+}
+#endif
+
 static bool synchronize(void)
 {
+#ifdef CALENDAR_MAC_DNS_TEST
+    if (!resolve_mac()) {
+        return false;
+    }
+#endif
     if (!request(CLOUD_ORIGIN "/v1/catalog", NULL, 0)) {
         return false;
     }
