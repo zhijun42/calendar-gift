@@ -6,6 +6,9 @@
 #include <time.h>
 
 #include "calendar_assets.h"
+#ifdef CALENDAR_PACK_PULL
+#include "pack_cloud.h"
+#endif
 #ifdef CALENDAR_PACK_SYNC
 #include "pack_sync.h"
 #endif
@@ -1172,6 +1175,12 @@ static void pack_test_command(const char *command)
 
 static void handle_serial_command(char *command)
 {
+#ifdef CALENDAR_PACK_PULL
+    if (!strcmp(command, "maccheck")) {
+        pack_cloud_check();
+        return;
+    }
+#endif
 #ifdef CALENDAR_PACK_POOL
     if (!strcmp(command, "poolinfo") || !strcmp(command, "history")) {
         player_status(!strcmp(command, "history"));
@@ -1339,7 +1348,13 @@ void app_main(void)
             ESP_ERROR_CHECK_WITHOUT_ABORT(photo_server_start());
 #ifdef CALENDAR_PACK_SYNC
             if (use_packs) {
-                ESP_ERROR_CHECK_WITHOUT_ABORT(pack_sync_start());
+                esp_err_t sync = pack_sync_start();
+                ESP_ERROR_CHECK_WITHOUT_ABORT(sync);
+#ifdef CALENDAR_PACK_PULL
+                if (sync == ESP_OK) {
+                    ESP_ERROR_CHECK_WITHOUT_ABORT(pack_cloud_start());
+                }
+#endif
             }
 #endif
             if (!station_view()->configured) {
@@ -1365,6 +1380,9 @@ void app_main(void)
         prefetch();
         update_swipe(esp_timer_get_time());
         station_poll();
+#ifdef CALENDAR_PACK_PULL
+        pack_cloud_online(station_view()->connected[0] != 0);
+#endif
 #if defined(CALENDAR_PACK_POOL) && !defined(CALENDAR_POOL_SANDBOX)
         static bool clock_started;
         if (!clock_started && station_view()->connected[0]) {

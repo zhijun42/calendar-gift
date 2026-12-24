@@ -10,6 +10,7 @@
 /layouts.local.json
 pack-ids.local.json
 /pack-sync.local/
+/pack-mac.local/
 /frame-key.local.txt
 /shortcuts-build/
 /main/calendar_assets.bin

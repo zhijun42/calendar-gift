@@ -51,7 +51,8 @@ static bool same_id(const pack_entry_t *lhs, const pack_entry_t *rhs)
 
 pack_index_t *pack_index_merge(const pack_index_t *old, const pack_entry_t *delta, unsigned count)
 {
-    if (!count || count > pack_batch_limit || old->generation == UINT32_MAX) {
+    if (!count || count > pack_index_limit || old->count > pack_index_limit - count ||
+        old->generation == UINT32_MAX) {
         return NULL;
     }
     pack_index_t *next = pack_index_alloc(old->count + count);

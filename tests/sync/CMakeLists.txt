@@ -6,6 +6,6 @@ add_executable(sync_test sync_test.c ../../main/pack_index.c ../../main/pack_poo
 target_include_directories(sync_test PRIVATE ../../main)
 target_compile_options(sync_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(sync_test PRIVATE ZLIB::ZLIB)
-foreach(scenario revision journal conflicts)
+foreach(scenario revision journal conflicts catchup)
     add_test(NAME sync_${scenario} COMMAND sync_test ${scenario})
 endforeach()

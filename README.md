@@ -40,6 +40,8 @@ ctest --test-dir build-swipe-test --output-on-failure
 
 ## microSD 内容池
 
+使用 [Mac 局域网服务](docs/pack-mac.md)时，ESP32 主动从配对的 Mac 拉取指定的 Pack。这版固件不会连接 Cloudflare，设备通过校验并回传确认后，Mac 端自动停止服务。
+
 已安装第四阶段固件的日历可以从配对的 Mac 接收 [Wi-Fi 增量发布](docs/pack-sync.md)。在项目根目录运行 `.venv/bin/python tools/publish.py --status` 查询当前清单。日常增补已有的 Pack 文件无需 USB、重新编译或重启。
 
 使用 [Pack 构建与安装流程](tests/packs/README.md)准备 SD 卡后，可以启用[随机内容池](tests/pool/README.md)。设备每天选取一个 Pack，锁定当天早晚六页，轮内不重复。展示历史保存在卡上，串口发送 `history` 可查询。普通 Flash 构建不读取内容池。

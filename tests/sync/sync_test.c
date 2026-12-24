@@ -76,6 +76,21 @@ static void journal(pack_index_t *initial)
     assert(!unlink(path));
 }
 
+static void catchup(pack_index_t *initial)
+{
+    // A calendar can miss multiple publications while it is offline.
+    pack_entry_t delta[pack_batch_limit + 1];
+    for (unsigned i = 0; i <= pack_batch_limit; ++i) {
+        delta[i] = row(i + 3, 1, i + 3);
+    }
+    pack_index_t *next = pack_index_merge(initial, delta, pack_batch_limit + 1);
+    assert(next && next->count == pack_batch_limit + 3 && next->generation == 1);
+    assert(!memcmp(next->rows, initial->rows, initial->count * sizeof(*delta)));
+    assert(!memcmp(next->rows + initial->count, delta, sizeof(delta)));
+    assert(!pack_index_merge(initial, delta, pack_index_limit));
+    free(next);
+}
+
 static void conflicts(pack_index_t *initial)
 {
     const pack_entry_t duplicate[] = {row(3, 1, 3), row(3, 2, 4)};
@@ -99,6 +114,7 @@ int main(int argc, char **argv)
     initial->rows[1] = row(2, 1, 2);
     if (!strcmp(argv[1], "revision")) revision(initial);
     else if (!strcmp(argv[1], "journal")) journal(initial);
+    else if (!strcmp(argv[1], "catchup")) catchup(initial);
     else if (!strcmp(argv[1], "conflicts")) conflicts(initial);
     else return 1;
     free(initial);

@@ -1,3 +1,4 @@
 Pillow>=10,<13
 playwright>=1.50,<2
 pyserial>=3.5,<4
+cryptography>=44,<49

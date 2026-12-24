@@ -7,6 +7,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "mbedtls/sha256.h"
 #include "pack_sd.h"
 
@@ -19,10 +20,31 @@ extern const uint8_t ca_end[] asm("_binary_pack_ca_pem_end");
 
 static const char *tag = "pack_sync";
 static QueueHandle_t requests, results;
+static SemaphoreHandle_t gate;
 static pack_index_t *pending;
 static uint8_t plan_digest[32];
 static uint8_t needed[pack_batch_limit];
 static unsigned changes;
+
+bool pack_sync_acquire(void)
+{
+    return gate && xSemaphoreTake(gate, 0) == pdTRUE;
+}
+
+void pack_sync_release(void)
+{
+    xSemaphoreGive(gate);
+}
+
+bool pack_sync_activate(pack_index_t *next)
+{
+    // Only one publisher can wait for the display task, which owns both active tables.
+    bool ok = false;
+    if (xQueueSend(requests, &next, 0) == pdTRUE) {
+        xQueueReceive(results, &ok, portMAX_DELAY);
+    }
+    return ok;
+}
 
 static esp_err_t reject(httpd_req_t *req, const char *status, const char *message)
 {
@@ -143,16 +165,22 @@ static esp_err_t commit(httpd_req_t *req)
         memcmp(digest, plan_digest, sizeof(digest)) || memchr(needed, 1, changes)) {
         return reject(req, "409 Conflict", "Incomplete or stale transaction");
     }
-    bool ok = false;
-    // HTTPD serializes all sync requests. The display task alone may swap the live index.
-    if (xQueueSend(requests, &pending, 0) == pdTRUE) {
-        xQueueReceive(results, &ok, portMAX_DELAY);
-    }
-    if (!ok) {
+    if (!pack_sync_activate(pending)) {
         return reject(req, "503 Service Unavailable", "Could not activate the new catalog");
     }
     pending = NULL;
     return httpd_resp_sendstr(req, "active");
+}
+
+static esp_err_t serve(httpd_req_t *req)
+{
+    if (!pack_sync_acquire()) {
+        return reject(req, "503 Service Unavailable", "Calendar is syncing, retry shortly");
+    }
+    const httpd_uri_t *route = req->user_ctx;
+    esp_err_t status = route->handler(req);
+    pack_sync_release();
+    return status;
 }
 
 void pack_sync_poll(bool busy, void (*drain)(void))
@@ -172,7 +200,8 @@ esp_err_t pack_sync_start(void)
 {
     requests = xQueueCreate(1, sizeof(pack_index_t *));
     results = xQueueCreate(1, sizeof(bool));
-    if (!requests || !results) {
+    gate = xSemaphoreCreateMutex();
+    if (!requests || !results || !gate) {
         return ESP_ERR_NO_MEM;
     }
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
@@ -196,14 +225,17 @@ esp_err_t pack_sync_start(void)
     if (err != ESP_OK) {
         return err;
     }
-    const httpd_uri_t routes[] = {
+    static const httpd_uri_t routes[] = {
         {.uri = "/v1/packs", .method = HTTP_GET, .handler = inventory},
         {.uri = "/v1/packs/plan", .method = HTTP_POST, .handler = plan},
         {.uri = "/v1/packs/file", .method = HTTP_PUT, .handler = upload},
         {.uri = "/v1/packs/commit", .method = HTTP_POST, .handler = commit},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-        err = httpd_register_uri_handler(server, &routes[i]);
+        httpd_uri_t guarded = routes[i];
+        guarded.handler = serve;
+        guarded.user_ctx = (void *)&routes[i];
+        err = httpd_register_uri_handler(server, &guarded);
         if (err != ESP_OK) {
             httpd_ssl_stop(server);
             return err;

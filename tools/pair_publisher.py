@@ -12,11 +12,12 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 DIRECTORY = Path(__file__).resolve().parents[1] / "pack-sync.local"
 
 
-def make_pair(directory):
+def make_pair(directory, *, mac_server=False):
     directory.mkdir(mode=0o700, exist_ok=False)
     start = datetime.now(timezone.utc) - timedelta(days=1)
     signing_key = ec.generate_private_key(ec.SECP256R1())
-    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Calendar Gift private CA")])
+    ca_name = "Calendar Gift Mac pull CA" if mac_server else "Calendar Gift private CA"
+    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, ca_name)])
 
     def certificate(subject, key):
         return (x509.CertificateBuilder().issuer_name(issuer).subject_name(subject)
@@ -29,15 +30,17 @@ def make_pair(directory):
           .add_extension(x509.SubjectKeyIdentifier.from_public_key(signing_key.public_key()), critical=False)
           .sign(signing_key, hashes.SHA256()))
     pem = serialization.Encoding.PEM
-    (directory / "pack_ca.pem").write_bytes(ca.public_bytes(pem))
-    for side, common, usage in (("device", "calendar-gift.local", ExtendedKeyUsageOID.SERVER_AUTH),
-                                ("publisher", "Calendar Gift Mac", ExtendedKeyUsageOID.CLIENT_AUTH)):
+    ca_file = "mac_ca.pem" if mac_server else "pack_ca.pem"
+    (directory / ca_file).write_bytes(ca.public_bytes(pem))
+    server = ("mac_server", "calendar-publisher.local") if mac_server else ("device", "calendar-gift.local")
+    client = ("pull_client", "Calendar Gift LCD7") if mac_server else ("publisher", "Calendar Gift Mac")
+    for (side, common), usage in ((server, ExtendedKeyUsageOID.SERVER_AUTH), (client, ExtendedKeyUsageOID.CLIENT_AUTH)):
         key = ec.generate_private_key(ec.SECP256R1())
         builder = (certificate(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common)]), key)
                    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
                    .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(signing_key.public_key()), critical=False)
                    .add_extension(x509.ExtendedKeyUsage([usage]), critical=False))
-        if side == "device":
+        if usage == ExtendedKeyUsageOID.SERVER_AUTH:
             builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(common)]), critical=False)
         cert = builder.sign(signing_key, hashes.SHA256())
         (directory / f"{side}.pem").write_bytes(cert.public_bytes(pem))
