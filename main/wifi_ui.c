@@ -1,13 +1,16 @@
 #include "wifi_ui.h"
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "lvgl.h"
+#include "number_wheel.h"
 #include "wifi_station.h"
 
 enum { WIDTH = 800, HEIGHT = 480 };
-typedef enum { LIST, NAME, PASSWORD, OPEN_NETWORK, WAIT, SUCCESS, CLOSED } page_t;
+typedef enum { SETTINGS_HOME, SCHEDULE, LIST, NAME, PASSWORD, OPEN_NETWORK, WAIT, SUCCESS, CLOSED } page_t;
+enum { AM_START, AM_END, PM_START, PM_END, INTERVAL, FIELD_COUNT };
 
 static struct {
     lv_display_t *display;
@@ -24,6 +27,18 @@ static struct {
     bool dirty;
     bool rebuild;
     bool failed;
+    calendar_schedule_t schedule;
+    schedule_save_fn save;
+    uint16_t values[FIELD_COUNT];
+    unsigned selected;
+    lv_obj_t *hour_wheel;
+    lv_obj_t *minute_wheel;
+    lv_obj_t *hour_caption;
+    lv_obj_t *minute_caption;
+    lv_obj_t *colon;
+    lv_obj_t *values_ui[FIELD_COUNT];
+    lv_obj_t *next_day;
+    lv_obj_t *interval_range;
 } ui;
 static atomic_bool active;
 static uint32_t ticks;
@@ -119,8 +134,10 @@ static void navigate(page_t page)
 
 static void back(lv_event_t *event)
 {
-    if (ui.page == LIST || ui.page == SUCCESS) {
+    if (ui.page == SETTINGS_HOME || ui.page == SUCCESS) {
         navigate(CLOSED);
+    } else if (ui.page == SCHEDULE || ui.page == LIST) {
+        navigate(ui.save ? SETTINGS_HOME : CLOSED);
     } else {
         station_cancel();
         ui.failed = false;
@@ -191,6 +208,197 @@ static void show_error(const char *message)
 {
     lv_label_set_text(ui.hint, message);
     lv_obj_set_style_text_color(ui.hint, lv_color_hex(RED), 0);
+}
+
+static void enter_wifi(lv_event_t *event)
+{
+    station_scan();
+    navigate(LIST);
+}
+
+static void enter_schedule(lv_event_t *event)
+{
+    const calendar_schedule_t *s = &ui.schedule;
+    ui.values[AM_START] = s->morning_start;
+    ui.values[AM_END] = s->morning_end;
+    ui.values[PM_START] = s->evening_start;
+    ui.values[PM_END] = s->evening_end;
+    ui.values[INTERVAL] = s->interval_minutes;
+    navigate(SCHEDULE);
+}
+
+static void setting_row(lv_obj_t *root, int y, const char *icon, const char *title,
+                        const char *detail, lv_event_cb_t handler)
+{
+    lv_obj_t *item = button(root, 32, y, 736, 116, NULL, WHITE, handler, NULL);
+    lv_obj_t *tile = block(item, 22, 28, 60, 60, LIGHT, 16);
+    lv_obj_t *symbol = label(tile, icon, GREEN);
+    lv_obj_set_style_text_font(symbol, &lv_font_montserrat_24, 0);
+    lv_obj_center(symbol);
+    lv_obj_set_pos(label(item, title, INK), 104, 23);
+    lv_obj_t *subtitle = label(item, detail, MUTED);
+    lv_obj_set_size(subtitle, 574, 28);
+    lv_label_set_long_mode(subtitle, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_pos(subtitle, 104, 64);
+    lv_obj_align(label(item, LV_SYMBOL_RIGHT, GREEN), LV_ALIGN_RIGHT_MID, -24, 0);
+}
+
+static void interval_description(char *text, size_t size, unsigned minutes)
+{
+    if (minutes < 1 || minutes > minutes_per_day) {
+        text[0] = 0;
+        return;
+    }
+    calendar_interval_t range = calendar_interval_range(minutes);
+    if (range.min_minutes == range.max_minutes) {
+        snprintf(text, size, "每 %d 分钟", range.min_minutes);
+    } else {
+        snprintf(text, size, "随机 %d-%d 分钟", range.min_minutes, range.max_minutes);
+    }
+}
+
+static void show_settings(lv_obj_t *root)
+{
+    button(root, 24, 18, 108, 48, LV_SYMBOL_LEFT " 返回", WHITE, back, NULL);
+    lv_obj_align(label(root, "设置", INK), LV_ALIGN_TOP_MID, 0, 29);
+    const char *ssid = station_view()->connected;
+    setting_row(root, 112, LV_SYMBOL_WIFI, "Wi-Fi 设置", *ssid ? ssid : "未连接", enter_wifi);
+    const calendar_schedule_t *s = &ui.schedule;
+    char interval[40], summary[112];
+    interval_description(interval, sizeof(interval), s->interval_minutes);
+    snprintf(summary, sizeof(summary), "%02d:%02d-%02d:%02d    %02d:%02d-%s%02d:%02d    %s",
+             s->morning_start / 60, s->morning_start % 60, s->morning_end / 60, s->morning_end % 60,
+             s->evening_start / 60, s->evening_start % 60, s->evening_end < s->evening_start ? "次日 " : "",
+             s->evening_end / 60, s->evening_end % 60, interval);
+    setting_row(root, 248, LV_SYMBOL_LOOP, "时段与轮播", summary, enter_schedule);
+    lv_obj_align(label(root, "日历在时段外自动息屏   轻触可唤醒 5 分钟", MUTED), LV_ALIGN_TOP_MID, 0, 406);
+}
+
+static void show_value(unsigned field)
+{
+    lv_obj_t *text = lv_obj_get_child(ui.values_ui[field], 0);
+    int value = ui.values[field];
+    if (field == INTERVAL) {
+        lv_label_set_text_fmt(text, "%d", value);
+        char interval[40];
+        interval_description(interval, sizeof(interval), value);
+        lv_label_set_text(ui.interval_range, interval);
+    } else {
+        lv_label_set_text_fmt(text, "%02d:%02d", value / 60, value % 60);
+        lv_label_set_text(ui.next_day, ui.values[PM_END] < ui.values[PM_START] ? "次日" : "");
+    }
+}
+
+static void wheel_changed(lv_event_t *event)
+{
+    int value = number_wheel_value(ui.minute_wheel);
+    if (ui.selected != INTERVAL) {
+        value += number_wheel_value(ui.hour_wheel) * 60;
+    }
+    ui.values[ui.selected] = value;
+    lv_label_set_text(ui.hint, "");
+    show_value(ui.selected);
+}
+
+static void edit_value(unsigned field)
+{
+    ui.selected = field;
+    for (unsigned i = 0; i < FIELD_COUNT; ++i) {
+        lv_obj_t *box = ui.values_ui[i];
+        lv_obj_t *text = lv_obj_get_child(box, 0);
+        lv_obj_set_style_bg_color(box, lv_color_hex(i == ui.selected ? GREEN : LIGHT), 0);
+        lv_obj_set_style_text_color(text, lv_color_hex(i == ui.selected ? WHITE : INK), 0);
+    }
+    lv_label_set_text(ui.hint, "");
+    const bool interval = field == INTERVAL;
+    int value = ui.values[field];
+    lv_obj_set_flag(ui.hour_wheel, LV_OBJ_FLAG_HIDDEN, interval);
+    lv_obj_set_flag(ui.hour_caption, LV_OBJ_FLAG_HIDDEN, interval);
+    lv_obj_set_flag(ui.colon, LV_OBJ_FLAG_HIDDEN, interval);
+    lv_obj_align(ui.minute_caption, LV_ALIGN_TOP_MID, interval ? 228 : 286, 90);
+    lv_obj_set_size(ui.minute_wheel, interval ? 280 : 116, 262);
+    lv_obj_align(ui.minute_wheel, LV_ALIGN_CENTER, interval ? 0 : 58, 0);
+    // Cancel both animations so an old gesture cannot change a newly selected field.
+    number_wheel_set(ui.hour_wheel, 0, 23, interval ? 0 : value / 60, true);
+    number_wheel_set(ui.minute_wheel, interval ? 1 : 0, interval ? minutes_per_day : 59,
+                     interval ? value : value % 60, !interval);
+}
+
+static void select_value(lv_event_t *event)
+{
+    edit_value((uintptr_t)lv_event_get_user_data(event));
+}
+
+static void save_schedule(lv_event_t *event)
+{
+    calendar_schedule_t draft = {
+        .morning_start = ui.values[AM_START], .morning_end = ui.values[AM_END],
+        .evening_start = ui.values[PM_START], .evening_end = ui.values[PM_END],
+        .interval_minutes = ui.values[INTERVAL],
+    };
+    if (!calendar_schedule_valid(&draft)) {
+        edit_value(draft.morning_end <= draft.morning_start ? AM_END :
+                   draft.evening_start < draft.morning_end ? PM_START : PM_END);
+        show_error("早上须在晚上之前   时段不可重叠或为空");
+    } else if (!ui.save(&draft)) {
+        edit_value(ui.selected);
+        show_error("保存失败   请重试");
+    } else {
+        ui.schedule = draft;
+        navigate(SETTINGS_HOME);
+    }
+}
+
+static void value_box(lv_obj_t *parent, unsigned field, int x)
+{
+    lv_obj_t *box = button(parent, x, 12, 116, 58, "", LIGHT, select_value, (void *)(uintptr_t)field);
+    lv_obj_set_style_text_font(lv_obj_get_child(box, 0), &lv_font_montserrat_24, 0);
+    ui.values_ui[field] = box;
+}
+
+static void show_schedule(lv_obj_t *root)
+{
+    button(root, 24, 18, 108, 48, LV_SYMBOL_LEFT " 取消", WHITE, back, NULL);
+    lv_obj_align(label(root, "时段与轮播", INK), LV_ALIGN_TOP_MID, 0, 29);
+    button(root, 662, 18, 114, 48, "保存", GREEN, save_schedule, NULL);
+    lv_obj_set_pos(label(root, "开始", MUTED), 156, 90);
+    lv_obj_set_pos(label(root, "结束", MUTED), 345, 90);
+    for (int n = 0; n < 2; ++n) {
+        lv_obj_t *row = block(root, 24, 126 + 90 * n, 440, 82, WHITE, 14);
+        lv_obj_align(label(row, n ? "晚上" : "早上", INK), LV_ALIGN_LEFT_MID, 20, 0);
+        value_box(row, n * 2, 96);
+        value_box(row, n * 2 + 1, 284);
+        if (n) {
+            ui.next_day = label(row, "", GREEN);
+            lv_obj_set_pos(ui.next_day, 227, 29);
+        }
+    }
+    lv_obj_t *row = block(root, 24, 306, 440, 82, WHITE, 14);
+    lv_obj_align(label(row, "基准间隔", INK), LV_ALIGN_LEFT_MID, 20, 0);
+    value_box(row, INTERVAL, 189);
+    lv_obj_align(label(row, "分钟", MUTED), LV_ALIGN_LEFT_MID, 327, 0);
+    ui.interval_range = label(root, "", GREEN);
+    lv_obj_set_pos(ui.interval_range, 28, 400);
+    ui.hint = label(root, "", MUTED);
+    lv_obj_set_pos(ui.hint, 28, 436);
+    ui.hour_caption = label(root, "小时", MUTED);
+    ui.minute_caption = label(root, "分钟", MUTED);
+    lv_obj_align(ui.hour_caption, LV_ALIGN_TOP_MID, 170, 90);
+    lv_obj_t *picker = block(root, 480, 126, 296, 262, WHITE, 14);
+    lv_obj_set_style_text_color(picker, lv_color_hex(INK), 0);
+    block(picker, 12, 108, 272, 46, LIGHT, 13);
+    ui.colon = label(picker, ":", INK);
+    lv_obj_center(ui.colon);
+    ui.hour_wheel = number_wheel_create(picker);
+    ui.minute_wheel = number_wheel_create(picker);
+    lv_obj_set_size(ui.hour_wheel, 116, 262);
+    lv_obj_align(ui.hour_wheel, LV_ALIGN_CENTER, -58, 0);
+    lv_obj_add_event_cb(ui.hour_wheel, wheel_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(ui.minute_wheel, wheel_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    for (unsigned i = 0; i < FIELD_COUNT; ++i) {
+        show_value(i);
+    }
+    edit_value(AM_START);
 }
 
 static void submit(lv_event_t *event)
@@ -325,6 +533,12 @@ static void rebuild(void)
     ui.rebuild = false;
     ui.revision = station_view()->revision;
     switch (ui.page) {
+    case SETTINGS_HOME:
+        show_settings(root);
+        break;
+    case SCHEDULE:
+        show_schedule(root);
+        break;
     case LIST:
         show_list(root);
         break;
@@ -356,7 +570,8 @@ const uint16_t *wifi_ui_pixels(void)
     return ui.pixels;
 }
 
-void wifi_ui_open(const uint8_t *glyphs, uint32_t now_ms)
+void settings_ui_open(const uint8_t *glyphs, uint32_t now_ms,
+                      const calendar_schedule_t *schedule, schedule_save_fn save)
 {
     if (active) {
         return;
@@ -388,8 +603,19 @@ void wifi_ui_open(const uint8_t *glyphs, uint32_t now_ms)
     lv_indev_set_mode(ui.pointer, LV_INDEV_MODE_EVENT);
     lv_indev_set_read_cb(ui.pointer, read_pointer);
     active = true;
-    station_scan();
-    navigate(LIST);
+    if (schedule && save) {
+        ui.schedule = *schedule;
+        ui.save = save;
+        navigate(SETTINGS_HOME);
+    } else {
+        station_scan();
+        navigate(LIST);
+    }
+}
+
+void wifi_ui_open(const uint8_t *glyphs, uint32_t now_ms)
+{
+    settings_ui_open(glyphs, now_ms, NULL, NULL);
 }
 
 void wifi_ui_close(void)
@@ -436,7 +662,7 @@ bool wifi_ui_refresh(uint32_t now_ms)
         wifi_ui_close();
         return true;
     }
-    if (ui.rebuild || (ui.page == LIST && station->revision != ui.revision)) {
+    if (ui.rebuild || ((ui.page == LIST || ui.page == SETTINGS_HOME) && station->revision != ui.revision)) {
         rebuild();
     }
     lv_timer_handler();

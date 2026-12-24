@@ -29,7 +29,7 @@ static esp_err_t reject(httpd_req_t *req, httpd_err_code_t status, const char *m
 static esp_err_t receive_photo(httpd_req_t *req)
 {
     if (wifi_ui_active()) {
-        return reject(req, HTTPD_400_BAD_REQUEST, "正在配网，请稍后重试");
+        return reject(req, HTTPD_400_BAD_REQUEST, "正在设置，请稍后重试");
     }
     // A browser form cannot submit raw JPEGs with this content type without a CORS preflight.
     char type[48];

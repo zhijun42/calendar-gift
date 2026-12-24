@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "calendar_assets.h"
+#include "calendar_schedule.h"
 #ifdef CALENDAR_PACK_PULL
 #ifdef CALENDAR_MAC_IPV6_TEST
 #include "esp_netif.h"
@@ -41,6 +42,7 @@
 #include "esp_lcd_touch_gt911.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -63,8 +65,6 @@ enum {
     expander_lcd_power = 1 << 6,
     touch_irq_pin = GPIO_NUM_4,
     seconds_per_day = 86400,
-    morning_hour = 6,
-    evening_hour = 18,
     date_right = 764,
     date_baseline = 94,
     date_spacing = 8,
@@ -107,11 +107,9 @@ static unsigned next_frame = 1;
 static nvs_handle_t settings;
 static bool have_settings;
 
-typedef enum {
-    PAGE_FILM,
-    PAGE_ALBUM,
-    PAGE_SOMEWHERE,
-} calendar_page_t;
+static calendar_schedule_t schedule;
+static calendar_playback_t playback = {.random_word = esp_random};
+static uint8_t display_lines;
 
 typedef struct {
     int64_t slot;
@@ -381,17 +379,33 @@ static void decode_image(image_asset_t image, uint16_t *pixels, size_t capacity)
     ESP_ERROR_CHECK(decode_jpeg(artwork + image.offset, image, pixels, capacity) ? ESP_OK : ESP_FAIL);
 }
 
-static int64_t current_calendar_slot(void)
+static calendar_period_t current_period(void)
 {
 #ifdef CALENDAR_POOL_SANDBOX
     if (test_slot) {
-        return test_slot;
+        return (calendar_period_t){.slot = test_slot, .active = true};
     }
 #endif
-    const int64_t local_seconds = (int64_t)time(NULL) + CALENDAR_UTC_OFFSET_SECONDS;
-    const int64_t seconds_since_morning = local_seconds - morning_hour * 3600;
-    const bool is_evening = seconds_since_morning % seconds_per_day >= (evening_hour - morning_hour) * 3600;
-    return (seconds_since_morning / seconds_per_day) * 2 + is_evening;
+    return calendar_period_at(&schedule, (int64_t)time(NULL) + CALENDAR_UTC_OFFSET_SECONDS);
+}
+
+static bool save_schedule(const calendar_schedule_t *draft)
+{
+    if (!have_settings || !calendar_schedule_valid(draft)) {
+        return false;
+    }
+    // Both windows must survive a reboot together, including changes to the day boundary.
+    esp_err_t result = nvs_set_blob(settings, "schedule_v1", draft, sizeof(*draft));
+    if (result == ESP_OK) {
+        result = nvs_commit(settings);
+    }
+    if (result != ESP_OK) {
+        ESP_LOGW(tag, "Could not save schedule: %s", esp_err_to_name(result));
+        return false;
+    }
+    schedule = *draft;
+    playback.next_page_us = 0;
+    return true;
 }
 
 static void save_setting(const char *key, int64_t value)
@@ -418,6 +432,7 @@ static void set_calendar_time(int64_t epoch)
 
 static void initialize_calendar(void)
 {
+    schedule = calendar_schedule_default;
     int64_t epoch = CALENDAR_BUILD_EPOCH;
     esp_err_t storage = nvs_flash_init();
     if (storage == ESP_OK) {
@@ -425,6 +440,12 @@ static void initialize_calendar(void)
     }
     have_settings = storage == ESP_OK;
     if (have_settings) {
+        calendar_schedule_t stored;
+        size_t size = sizeof(stored);
+        if (nvs_get_blob(settings, "schedule_v1", &stored, &size) == ESP_OK &&
+            size == sizeof(stored) && calendar_schedule_valid(&stored)) {
+            schedule = stored;
+        }
         int64_t stored_value;
         if (nvs_get_i64(settings, "epoch", &stored_value) == ESP_OK && stored_value > epoch) {
             epoch = stored_value;
@@ -435,7 +456,7 @@ static void initialize_calendar(void)
     if (time(NULL) < epoch) {
         set_calendar_time(epoch);
     }
-    observed_slot = current_calendar_slot();
+    observed_slot = current_period().slot;
 }
 
 static unsigned cycle_index(int64_t offset, int count)
@@ -506,12 +527,17 @@ static void draw_calendar_date(uint16_t *pixels, int64_t day)
 
 static void release_neighbors(void);
 
-static void open_wifi_settings(void)
+static void open_settings(bool wifi_only)
 {
     release_neighbors();
     menu_deadline = 0;
-    wifi_ui_open(artwork + WIFI_GLYPH_OFFSET, esp_timer_get_time() / 1000);
-    ESP_LOGI(tag, "Wi-Fi settings %s", wifi_ui_active() ? "open" : "unavailable");
+    uint32_t now_ms = esp_timer_get_time() / 1000;
+    if (wifi_only) {
+        wifi_ui_open(artwork + WIFI_GLYPH_OFFSET, now_ms);
+    } else {
+        settings_ui_open(artwork + WIFI_GLYPH_OFFSET, now_ms, &schedule, save_schedule);
+    }
+    ESP_LOGI(tag, "Settings %s", wifi_ui_active() ? "open" : "unavailable");
 }
 
 static void draw_controls(uint16_t *frame)
@@ -792,7 +818,8 @@ static bool in_range(int step)
 static void prefetch(void)
 {
     collect_decoded(0);
-    if (!decode_queue || preparing || cache_unavailable || photo_pinned || wifi_ui_active() || menu_deadline) {
+    if (!(display_lines & expander_lcd_backlight) || !decode_queue || preparing || cache_unavailable ||
+        photo_pinned || wifi_ui_active() || menu_deadline) {
         return;
     }
     int step = swipe.offset ? (swipe.offset < 0 ? 1 : -1) : preferred_step;
@@ -848,6 +875,7 @@ static void open_calendar_card(void)
     if (photo_pinned) {
         return;
     }
+    playback.next_page_us = 0;
     cancel_swipe();
 #ifdef CALENDAR_PACK_POOL
     // A decoded neighbor or manual preview must never consume a Pack.
@@ -909,6 +937,7 @@ static void switch_display(bool photo)
         log_screen();
     } else if (photo_unpin(settings) == ESP_OK) {
         photo_pinned = false;
+        observed_slot = current_period().slot;
         browse_slots = 0;
         open_calendar_card();
     } else {
@@ -940,6 +969,55 @@ static void change_page(calendar_page_t page)
     }
 }
 
+static void backlight(bool on)
+{
+    static int64_t retry_us;
+    // The same expander also holds the LCD reset, touch reset and SD select lines.
+    const uint8_t next = on ? display_lines | expander_lcd_backlight : display_lines & ~expander_lcd_backlight;
+    if (next == display_lines || esp_timer_get_time() < retry_us) {
+        return;
+    }
+    if (i2c_master_transmit(expander_output, &next, 1, 50) == ESP_OK) {
+        display_lines = next;
+        ESP_LOGI(tag, "Backlight %s", on ? "on" : "off");
+    } else {
+        retry_us = esp_timer_get_time() + 1000000;
+        ESP_LOGW(tag, "Backlight change failed");
+    }
+}
+
+static void update_playback(int64_t now)
+{
+    const calendar_period_t period = current_period();
+    const bool busy = wifi_ui_active() || menu_deadline || gesture.down || swipe.dragging || swipe.settling;
+    const bool needs_card = period.slot != observed_slot || !current.valid;
+    playback_action_t action = calendar_playback_step(&playback, &schedule, now, period.active,
+                                                      busy, photo_pinned, needs_card);
+    if (action == PLAYBACK_SLEEP) {
+        if (display_lines & expander_lcd_backlight) {
+            backlight(false);
+#ifndef CALENDAR_POOL_SANDBOX
+            if (!(display_lines & expander_lcd_backlight)) {
+                save_setting("epoch", time(NULL));
+            }
+#endif
+        }
+        return;
+    }
+    if (action == PLAYBACK_LOAD) {
+        observed_slot = period.slot;
+        browse_slots = 0;
+        calendar_page = PAGE_FILM;
+#ifndef CALENDAR_POOL_SANDBOX
+        save_setting("epoch", time(NULL));
+#endif
+        open_calendar_card();
+    } else if (action == PLAYBACK_ADVANCE) {
+        change_page(calendar_next_page(calendar_page, SOMEWHERE_DAY_COUNT > 0));
+    }
+    backlight(true);
+}
+
 static void scroll_tracks(int target)
 {
     if (!current.album.view_height) {
@@ -963,7 +1041,7 @@ static void tap_calendar(int x, int y)
     if (menu_deadline) {
         menu_deadline = 0;
         if (contains_point(ui_wifi_region, x, y)) {
-            open_wifi_settings();
+            open_settings(false);
         } else if (contains_point(ui_photo_region, x, y)) {
             switch_display(true);
         } else if (contains_point(ui_calendar_region, x, y)) {
@@ -1061,6 +1139,7 @@ static void handle_touch(bool down, int x, int y, int64_t now)
 static void poll_touch(void)
 {
     static int64_t touch_error_at_ms;
+    static bool waking;
     if (!touch) {
         return;
     }
@@ -1077,6 +1156,14 @@ static void poll_touch(void)
     uint8_t count = 0;
     result = esp_lcd_touch_get_data(touch, &point, &count, 1);
     if (result != ESP_OK) {
+        return;
+    }
+    // A wake-up tap must not turn the page or select a hidden control.
+    if (waking || !(display_lines & expander_lcd_backlight)) {
+        waking = count != 0;
+        if (waking) {
+            calendar_wake(&playback, esp_timer_get_time());
+        }
         return;
     }
     if (wifi_ui_active()) {
@@ -1246,7 +1333,9 @@ static void handle_serial_command(char *command)
         wifi_ui_close();
         present_frame();
     } else if (strcmp(command, "setup") == 0) {
-        open_wifi_settings();
+        open_settings(true);
+    } else if (strcmp(command, "settings") == 0) {
+        open_settings(false);
     } else if (strcmp(command, "menu") == 0) {
         show_menu();
     } else if (strcmp(command, "calendar") == 0 || strcmp(command, "photo") == 0) {
@@ -1271,9 +1360,9 @@ static void handle_serial_command(char *command)
         if (*end == '\0' && epoch >= INT64_C(1577836800) && epoch < INT64_C(4102444800)) {
             set_calendar_time(epoch);
             save_setting("epoch", epoch);
-            observed_slot = current_calendar_slot();
-            browse_slots = 0;
-            open_calendar_card();
+            if (!photo_pinned) {
+                current.valid = false;
+            }
         }
     }
 }
@@ -1335,8 +1424,8 @@ void app_main(void)
         // Power may have failed between the SD commit and the clock checkpoint.
         uint32_t last = player_last_day();
         if (last && observed_slot / 2 < last) {
-            set_calendar_time((int64_t)last * seconds_per_day + morning_hour * 3600 - CALENDAR_UTC_OFFSET_SECONDS);
-            observed_slot = current_calendar_slot();
+            set_calendar_time((int64_t)last * seconds_per_day + schedule.morning_start * 60 - CALENDAR_UTC_OFFSET_SECONDS);
+            observed_slot = current_period().slot;
         }
 #endif
 #endif
@@ -1347,15 +1436,22 @@ void app_main(void)
 #else
     lines |= expander_sd_idle;
 #endif
+    display_lines = lines;
     photo_pinned = have_settings && photo_is_pinned(settings) && photo_restore(settings, current.pixels);
     if (photo_pinned) {
         present_frame();
         log_screen();
-    } else {
+    } else if (current_period().active) {
         open_calendar_card();
+    } else {
+        // The first real display, including a manual wake, should consume the Pack.
+        memset(current.pixels, 0, frame_bytes);
     }
-    lines |= expander_lcd_backlight;
-    ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &lines, 1, 50));
+    if (photo_pinned || current.valid) {
+        backlight(true);
+    } else {
+        ESP_ERROR_CHECK(i2c_master_transmit(expander_output, &display_lines, 1, 50));
+    }
     ESP_LOGI(tag, "LCD7 calendar ready, %ux%u", screen_width, screen_height);
     if (have_settings) {
         esp_err_t err = station_start(settings);
@@ -1375,7 +1471,7 @@ void app_main(void)
             }
 #endif
             if (!station_view()->configured) {
-                open_wifi_settings();
+                open_settings(true);
             }
         } else {
             ESP_LOGE(tag, "Wi-Fi unavailable: %s", esp_err_to_name(err));
@@ -1415,15 +1511,7 @@ void app_main(void)
             menu_deadline = 0;
             present_frame();
         }
-        const int64_t latest_slot = current_calendar_slot();
-        if (latest_slot != observed_slot && !wifi_ui_active() && !menu_deadline) {
-            observed_slot = latest_slot;
-            browse_slots = 0;
-#ifndef CALENDAR_POOL_SANDBOX
-            save_setting("epoch", time(NULL));
-#endif
-            open_calendar_card();
-        }
+        update_playback(esp_timer_get_time());
         vTaskDelay(pdMS_TO_TICKS(swipe.dragging || swipe.settling || gesture.down ? 6 : 12));
     }
 }
