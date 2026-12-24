@@ -3,7 +3,7 @@
 import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from pathlib import Path
 import re
 import socket
@@ -38,20 +38,28 @@ def route_to(peer):
         return lan_address(sock.getsockname()[0])
 
 
-def configure(address, directory=MAC, keys=KEYS):
-    address = lan_address(address)
+def global_ipv6(value):
+    address = IPv6Address(value)
+    if not address.is_global or address.is_multicast or address.ipv4_mapped or address.scope_id:
+        raise ValueError("Use a global unicast IPv6 address")
+    return str(address)
+
+
+def configure(address, directory=MAC, keys=KEYS, *, ipv6=False):
+    address = global_ipv6(address) if ipv6 else lan_address(address)
     signer = SignedCatalog(keys)
     if not directory.exists():
         make_pair(directory, mac_server=True)
     for name in ("mac_ca", "mac_server", "mac_server_key", "pull_client", "pull_client_key"):
         if not (directory / (name + ".pem")).is_file():
             raise ValueError("Incomplete Mac pairing directory")
-    (directory / "mac_config.h").write_text(
-        '#pragma once\n#define CLOUD_ORIGIN "https://' + address + ':' + str(PORT) + '"\n'
+    host = f"[{address}]" if ipv6 else address
+    (directory / ("mac_ipv6.h" if ipv6 else "mac_config.h")).write_text(
+        '#pragma once\n#define CLOUD_ORIGIN "https://' + host + ':' + str(PORT) + '"\n'
         'static const unsigned char cloud_target[16] = {' + ",".join(map(str, signer.target)) + '};\n'
     )
-    (directory / "address.txt").write_text(address + "\n")
-    print(f"Mac endpoint {address}:{PORT} prepared. Keep {directory.name} private.")
+    (directory / ("address6.txt" if ipv6 else "address.txt")).write_text(address + "\n")
+    print(f"Mac endpoint {'IPv6' if ipv6 else address}:{PORT} prepared. Keep {directory.name} private.")
 
 
 def release(packs, directory=MAC, keys=KEYS):
@@ -96,7 +104,7 @@ class PackHandler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
             return self.reply(400)
         if self.path == "/v1/catalog":
-            print(f"GET catalog from {self.client_address[0]} release={self.server.version}", flush=True)
+            print(f"GET catalog from {self.server.peer_label} release={self.server.version}", flush=True)
             return self.reply(200, self.server.signed)
         pack = self.server.files.get(self.path)
         if pack is None:
@@ -111,7 +119,7 @@ class PackHandler(BaseHTTPRequestHandler):
         data = pack.path.read_bytes()
         if hashlib.sha256(data).digest() != pack.digest:
             return self.reply(409)
-        print(f"GET {pack.id} from {self.client_address[0]} offset={start} bytes={len(data)-start}", flush=True)
+        print(f"GET {pack.id} from {self.server.peer_label} offset={start} bytes={len(data)-start}", flush=True)
         span = f"bytes {start}-{len(data)-1}/{len(data)}" if requested else None
         self.reply(206 if requested else 200, data[start:], span)
         self.server.sent += len(data) - start
@@ -125,7 +133,9 @@ class PackHandler(BaseHTTPRequestHandler):
         if len(body) != RECEIPT.size:
             return self.reply(400)
         magic, version, digest, local, count, size = RECEIPT.unpack(body)
-        if magic != b"ACK1" or version != self.server.version or digest != hashlib.sha256(self.server.signed).digest():
+        if magic != self.server.receipt_magic or version != self.server.version or digest != hashlib.sha256(self.server.signed).digest():
+            return self.reply(409)
+        if magic == b"VFY1" and (count != 1 or size != self.server.test_size or self.server.sent < size):
             return self.reply(409)
         self.reply(201)
         self.server.confirmed = True
@@ -134,8 +144,11 @@ class PackHandler(BaseHTTPRequestHandler):
 
 
 class PackServer(HTTPServer):
+    receipt_magic = b"ACK1"
+
     def __init__(self, address, peer, packs, directory=MAC, keys=KEYS):
         self.peer = peer
+        self.peer_label = "paired IPv6" if self.address_family == socket.AF_INET6 else peer
         self.confirmed = False
         self.sent = 0
         self.files = {"/v1/blobs/" + p.digest.hex(): p for p in packs}
@@ -145,10 +158,13 @@ class PackServer(HTTPServer):
         self.tls.verify_mode = ssl.CERT_REQUIRED
         super().__init__(address, PackHandler)
         try:
-            self.version, self.signed = release(packs, directory, keys)
+            self.version, self.signed = self.catalog(packs, directory, keys)
         except Exception:
             self.server_close()
             raise
+
+    def catalog(self, packs, directory, keys):
+        return release(packs, directory, keys)
 
     def verify_request(self, request, client_address):
         return client_address[0] == self.peer
@@ -162,25 +178,56 @@ class PackServer(HTTPServer):
             print(f"LAN connection closed: {type(error).__name__}", flush=True)
 
 
+class IPv6VerificationServer(PackServer):
+    address_family = socket.AF_INET6
+    receipt_magic = b"VFY1"
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
+
+    def catalog(self, packs, directory, keys):
+        signed = (directory / "manifest.bin").read_bytes()
+        version, previous = SignedCatalog(keys).decode(signed)
+        if (len(packs) != 1 or list(previous) != [packs[0].id] or
+                previous[packs[0].id].descriptor() != packs[0].descriptor()):
+            raise ValueError("IPv6 verification requires the last installed single-Pack Mac release")
+        self.test_size = packs[0].size
+        return version, signed
+
+    def verify_request(self, request, client_address):
+        return IPv6Address(client_address[0]) == IPv6Address(self.peer)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--setup", action="store_true", help="Prepare Mac-only credentials and firmware settings")
-    parser.add_argument("--peer", help="Calendar's LAN IPv4 address, defaults to calendar-gift.local")
+    parser.add_argument("--peer", help="Calendar address, required in IPv6 verification mode")
+    parser.add_argument("--verify-ipv6", metavar="MAC_IPV6", help="Verify the previous release over IPv6 without installing")
     parser.add_argument("--dir", type=Path, default=ROOT / "content.local/packages")
     parser.add_argument("--only", type=int, nargs="+", help="One-based positions in catalog.json")
     parser.add_argument("--timeout", type=int, default=300, help="Seconds to wait for a confirmed installation")
     args = parser.parse_args()
     if args.setup == bool(args.only) or args.timeout < 1:
         parser.error("Choose --setup or --only and a positive timeout")
-    peer = lan_address(args.peer or socket.gethostbyname(HOST))
-    address = route_to(peer)
+    if args.verify_ipv6:
+        if not args.setup and not args.peer:
+            parser.error("IPv6 verification requires --peer")
+        address = global_ipv6(args.verify_ipv6)
+        peer = global_ipv6(args.peer) if args.peer else None
+        server_type, address_file = IPv6VerificationServer, "address6.txt"
+    else:
+        peer = lan_address(args.peer or socket.gethostbyname(HOST))
+        address = route_to(peer)
+        server_type, address_file = PackServer, "address.txt"
     if args.setup:
-        return configure(address)
-    if address != (MAC / "address.txt").read_text().strip():
+        return configure(address, ipv6=bool(args.verify_ipv6))
+    if address != (MAC / address_file).read_text().strip():
         raise ValueError("Mac address changed. Rerun --setup and rebuild the Mac pull firmware.")
     packs = selected(args.dir, args.only)
-    with PackServer((address, PORT), peer, packs) as server:
-        print(f"Ready {address}:{PORT} mTLS peer={peer} release={server.version} packs={len(packs)}", flush=True)
+    with server_type((address, PORT), peer, packs) as server:
+        print(f"Ready {'IPv6' if args.verify_ipv6 else address}:{PORT} mTLS peer={server.peer_label} "
+              f"release={server.version} packs={len(packs)}", flush=True)
         end = time.monotonic() + args.timeout
         while not server.confirmed:
             server.timeout = max(0, end - time.monotonic())

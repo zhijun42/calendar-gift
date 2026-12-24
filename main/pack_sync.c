@@ -204,6 +204,11 @@ esp_err_t pack_sync_start(void)
     if (!requests || !results || !gate) {
         return ESP_ERR_NO_MEM;
     }
+#ifdef CALENDAR_MAC_IPV6_TEST
+    // A download test must not expose the LAN upload services on global IPv6.
+    ESP_LOGI(tag, "IPv6 download test, LAN servers disabled");
+    return ESP_OK;
+#endif
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
     config.servercert = cert;
     config.servercert_len = cert_end - cert;

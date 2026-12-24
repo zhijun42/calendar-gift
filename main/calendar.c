@@ -7,6 +7,9 @@
 
 #include "calendar_assets.h"
 #ifdef CALENDAR_PACK_PULL
+#ifdef CALENDAR_MAC_IPV6_TEST
+#include "esp_netif.h"
+#endif
 #include "pack_cloud.h"
 #endif
 #ifdef CALENDAR_PACK_SYNC
@@ -1176,6 +1179,18 @@ static void pack_test_command(const char *command)
 static void handle_serial_command(char *command)
 {
 #ifdef CALENDAR_PACK_PULL
+#ifdef CALENDAR_MAC_IPV6_TEST
+    if (!strcmp(command, "macip")) {
+        esp_ip6_addr_t address;
+        esp_netif_t *station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (esp_netif_get_ip6_global(station, &address) == ESP_OK) {
+            ESP_LOGI(tag, "Station IPv6 " IPV6STR, IPV62STR(address));
+        } else {
+            ESP_LOGW(tag, "Station IPv6 pending");
+        }
+        return;
+    }
+#endif
     if (!strcmp(command, "maccheck")) {
         pack_cloud_check();
         return;
@@ -1345,7 +1360,9 @@ void app_main(void)
     if (have_settings) {
         esp_err_t err = station_start(settings);
         if (err == ESP_OK) {
+#ifndef CALENDAR_MAC_IPV6_TEST
             ESP_ERROR_CHECK_WITHOUT_ABORT(photo_server_start());
+#endif
 #ifdef CALENDAR_PACK_SYNC
             if (use_packs) {
                 esp_err_t sync = pack_sync_start();
@@ -1380,7 +1397,7 @@ void app_main(void)
         prefetch();
         update_swipe(esp_timer_get_time());
         station_poll();
-#ifdef CALENDAR_PACK_PULL
+#if defined(CALENDAR_PACK_PULL) && !defined(CALENDAR_MAC_IPV6_TEST)
         pack_cloud_online(station_view()->connected[0] != 0);
 #endif
 #if defined(CALENDAR_PACK_POOL) && !defined(CALENDAR_POOL_SANDBOX)

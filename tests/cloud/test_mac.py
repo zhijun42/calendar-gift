@@ -10,7 +10,7 @@ import uuid
 
 from tools.pair_publisher import make_pair
 from tools.publish import Pack
-from tools.serve_packs import PackServer, RECEIPT, configure, lan_address, release
+from tools.serve_packs import IPv6VerificationServer, PackServer, RECEIPT, configure, global_ipv6, lan_address, release
 
 
 class MacPullTest(unittest.TestCase):
@@ -33,12 +33,13 @@ class MacPullTest(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
 
-    def request(self, path, *, body=None, headers=None, paired=True):
+    def request(self, path, *, body=None, headers=None, paired=True, server=None):
         ctx = ssl.create_default_context(cafile=str(self.mac / "mac_ca.pem"))
         if paired:
             ctx.load_cert_chain(self.mac / "pull_client.pem", self.mac / "pull_client_key.pem")
         conn = http.client.HTTPSConnection("calendar-publisher.local", context=ctx, timeout=3)
-        with socket.create_connection(self.server.server_address, timeout=3) as sock:
+        address = (server or self.server).server_address[:2]
+        with socket.create_connection(address, timeout=3) as sock:
             try:
                 conn.sock = ctx.wrap_socket(sock, server_hostname=conn.host)
                 conn.request("GET" if body is None else "PUT", path, body, headers or {})
@@ -65,6 +66,36 @@ class MacPullTest(unittest.TestCase):
         self.assertEqual(self.request(self.blob, headers={"Range": "bytes=99999-"})[0], 416)
         self.pack.path.write_bytes(b"changed")
         self.assertEqual(self.request(self.blob)[0], 409)
+
+    def test_ipv6_address_scope(self):
+        for address in ("127.0.0.1", "::", "::1", "fe80::1", "fc00::1", "ff02::1", "::ffff:8.8.8.8"):
+            with self.assertRaises(ValueError):
+                global_ipv6(address)
+        self.assertEqual(global_ipv6("2606:4700:4700:0:0:0:0:1111"), "2606:4700:4700::1111")
+
+    @unittest.skipUnless(socket.has_ipv6, "Requires IPv6 loopback")
+    def test_ipv6_requires_real_download_and_distinct_receipt(self):
+        original = (self.mac / "manifest.bin").read_bytes()
+        with IPv6VerificationServer(("::1", 0), "::1", [self.pack], self.mac, self.keys) as server:
+            self.assertTrue(server.socket.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
+            self.assertFalse(server.verify_request(None, ("::2", 12345)))
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(self.request("/v1/catalog", server=server), (200, original))
+                digest = hashlib.sha256(original).digest()
+                verified = RECEIPT.pack(b"VFY1", 1, digest, 2, 1, self.pack.size)
+                stale = RECEIPT.pack(b"ACK1", 1, digest, 2, 1, self.pack.size)
+                self.assertEqual(self.request("/v1/receipt", body=verified, server=server)[0], 409)
+                self.assertEqual(self.request(self.blob, server=server), (200, self.pack.path.read_bytes()))
+                self.assertEqual(self.request("/v1/receipt", body=stale, server=server)[0], 409)
+                self.assertFalse(server.confirmed)
+                self.assertEqual(self.request("/v1/receipt", body=verified, server=server)[0], 201)
+                self.assertTrue(server.confirmed)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual((self.mac / "manifest.bin").read_bytes(), original)
 
     def test_exact_receipt_and_stable_release(self):
         status, signed = self.request("/v1/catalog")

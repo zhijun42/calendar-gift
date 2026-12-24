@@ -2,7 +2,11 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef CALENDAR_MAC_IPV6_TEST
+#include "mac_ipv6.h"
+#else
 #include "mac_config.h"
+#endif
 extern const char mac_ca[] asm("_binary_mac_ca_pem_start");
 extern const char pull_cert[] asm("_binary_pull_client_pem_start");
 extern const char pull_key[] asm("_binary_pull_client_key_pem_start");
@@ -58,8 +62,13 @@ static int open_request(const char *url, const receipt_t *receipt, unsigned offs
 {
     esp_http_client_config_t config = {
         .url = url,
+#ifdef CALENDAR_MAC_IPV6_TEST
+        .addr_type = HTTP_ADDR_TYPE_INET6, .timeout_ms = 12000,
+#else
+        .timeout_ms = 5000,
+#endif
         .cert_pem = mac_ca, .common_name = "calendar-publisher.local",
-        .client_cert_pem = pull_cert, .client_key_pem = pull_key, .timeout_ms = 5000,
+        .client_cert_pem = pull_cert, .client_key_pem = pull_key,
         .disable_auto_redirect = true, .user_agent = "CalendarGiftLCD7/1.0",
         .method = receipt ? HTTP_METHOD_PUT : HTTP_METHOD_GET, .buffer_size = 4096,
     };
@@ -217,6 +226,27 @@ static int receive_chunk(void *context, void *data, size_t bytes)
     return -1;
 }
 
+#ifdef CALENDAR_MAC_IPV6_TEST
+static bool verify_stream(transfer_t *file, const pack_entry_t *entry)
+{
+    uint8_t digest[32];
+    uint8_t *buffer = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    bool ok = buffer && mbedtls_sha256_starts(&sha, 0) == 0;
+    while (ok && file->received < file->total) {
+        unsigned left = file->total - file->received;
+        int n = receive_chunk(file, buffer, left < 8192 ? left : 8192);
+        ok = n > 0 && mbedtls_sha256_update(&sha, buffer, n) == 0;
+    }
+    ok = ok && esp_http_client_is_complete_data_received(connection) &&
+         mbedtls_sha256_finish(&sha, digest) == 0 && !memcmp(digest, entry->digest, 32);
+    mbedtls_sha256_free(&sha);
+    free(buffer);
+    return ok;
+}
+#endif
+
 static bool download(const pack_entry_t *entry)
 {
     char url[sizeof(CLOUD_ORIGIN "/v1/blobs/") + 64] = CLOUD_ORIGIN "/v1/blobs/";
@@ -227,8 +257,12 @@ static bool download(const pack_entry_t *entry)
     transfer_t file = {
         .url = url, .total = entry->bytes, .deadline = esp_timer_get_time() + 600000000,
     };
+#ifdef CALENDAR_MAC_IPV6_TEST
+    bool ok = verify_stream(&file, entry);
+#else
     // A local transfer must never silently inherit a partial download from another origin.
     bool ok = pack_sd_upload(entry, receive_chunk, &file);
+#endif
     if (!ok || !esp_http_client_is_complete_data_received(connection)) {
         disconnect();
     }
@@ -312,6 +346,22 @@ static bool synchronize(void)
         return false;
     }
     receipt.version = manifest->version;
+#ifdef CALENDAR_MAC_IPV6_TEST
+    // Only replay the currently installed signed release. Never update the index or the installation receipt.
+    const pack_entry_t *entry = manifest->rows;
+    bool verified = manifest->count == 1 && receipt.version == last.version &&
+                    entry->bytes > 1024 && entry->bytes <= pack_size_limit && download(entry);
+    if (verified) {
+        ESP_LOGI(tag, "Verified IPv6 SHA-256 bytes=%u", (unsigned)entry->bytes);
+        memcpy(receipt.magic, "VFY1", 4);
+        receipt.local = last.local;
+        receipt.downloaded = 1;
+        receipt.bytes = entry->bytes;
+        verified = request(CLOUD_ORIGIN "/v1/receipt", &receipt, 0);
+    }
+    free(manifest);
+    return verified;
+#endif
     if (!pack_sync_acquire()) {
         free(manifest);
         return false;

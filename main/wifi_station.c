@@ -103,6 +103,10 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(events, GOT_IP);
+#ifdef CALENDAR_MAC_IPV6_TEST
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_create_ip6_linklocal(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")));
+#endif
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupSetBits(events, LOST_WIFI);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
